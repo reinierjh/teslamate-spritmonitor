@@ -6,6 +6,8 @@
     proxyManagedAuth: false,
     uiConfigResolved: false,
     preview: null,
+    reconciliation: null,
+    reconciliationLoading: false,
     tyres: [],
     trailerDays: [],
     selectedCandidate: null,
@@ -546,6 +548,179 @@
     updateWriteGates();
   }
 
+  function comparisonValue(value) {
+    if (value === null || value === undefined || value === "") return "Not provided";
+    if (Array.isArray(value)) return value.length ? value.map(comparisonValue).join(", ") : "None";
+    if (typeof value === "object") {
+      try {
+        return JSON.stringify(value);
+      } catch {
+        return "Not available";
+      }
+    }
+    return String(value);
+  }
+
+  function appendComparisonFields(target, fields) {
+    const list = element("dl", "reconciliation-fields");
+    fields.forEach(([label, value]) => {
+      const row = element("div", "reconciliation-field");
+      row.append(element("dt", "", label), element("dd", "", comparisonValue(value)));
+      list.append(row);
+    });
+    target.append(list);
+  }
+
+  function reconciliationStatus(status) {
+    const statuses = {
+      matched: { label: "Possible match", kind: "possible" },
+      ambiguous: { label: "Uncertain match", kind: "uncertain" },
+      unmatched: { label: "No possible match identified", kind: "unmatched" },
+    };
+    return statuses[status] || { label: "Status unclear", kind: "uncertain" };
+  }
+
+  function renderReconciliationItem(item, index) {
+    const record = item?.spritmonitor && typeof item.spritmonitor === "object" ? item.spritmonitor : {};
+    const teslamate = item?.teslamate && typeof item.teslamate === "object" ? item.teslamate : null;
+    const status = reconciliationStatus(item?.status);
+    const card = element("article", `reconciliation-record reconciliation-record--${status.kind}`);
+    const heading = element("div", "reconciliation-record__heading");
+    const title = element("div", "");
+    title.append(
+      element("p", "reconciliation-record__index", `EXISTING RECORD · ${numberLabel(index + 1)}`),
+      element("h3", "", `Spritmonitor · ${comparisonValue(record.date)}`),
+    );
+    heading.append(title, element("span", `reconciliation-badge reconciliation-badge--${status.kind}`, status.label));
+    card.append(heading);
+
+    const sources = element("div", "reconciliation-sources");
+    const existing = element("section", "reconciliation-source");
+    existing.append(element("h4", "", "Spritmonitor record"));
+    appendComparisonFields(existing, [
+      ["ID", record.id],
+      ["Date", record.date],
+      ["Odometer", record.odometer],
+      ["Quantity", record.quantity],
+      ["Cost", record.cost],
+      ["Currency ID", record.currencyid],
+      ["Attributes", record.attributes],
+    ]);
+    sources.append(existing);
+
+    const comparison = element("section", "reconciliation-source");
+    comparison.append(element("h4", "", "TeslaMate comparison"));
+    if (!teslamate) {
+      comparison.append(element("p", "reconciliation-no-source", "No TeslaMate record is linked in this response."));
+    } else {
+      appendComparisonFields(comparison, [
+        ["Date", teslamate.date],
+        ["Odometer", teslamate.odometer_km === null || teslamate.odometer_km === undefined ? teslamate.odometer_km : `${comparisonValue(teslamate.odometer_km)} km`],
+        ["Energy", teslamate.quantity_kwh === null || teslamate.quantity_kwh === undefined ? teslamate.quantity_kwh : `${comparisonValue(teslamate.quantity_kwh)} kWh`],
+        ["Price", teslamate.price],
+        ["Price currency", teslamate.price_currency],
+        ["Charge IDs", teslamate.charge_ids],
+      ]);
+    }
+    sources.append(comparison);
+    card.append(sources);
+
+    const differences = Array.isArray(item?.differences) ? item.differences : [];
+    const differencesSection = element("section", "reconciliation-differences");
+    differencesSection.append(element("h4", "", "Differences returned"));
+    if (!differences.length) {
+      differencesSection.append(element("p", "reconciliation-no-source", "No differences were returned for this item."));
+    } else {
+      const list = element("ul", "reconciliation-difference-list");
+      differences.forEach((difference) => {
+        const row = element("li", "reconciliation-difference");
+        row.append(element("strong", "", comparisonValue(difference?.field)));
+        const values = element("div", "reconciliation-difference__values");
+        values.append(
+          element("span", "", `Spritmonitor: ${comparisonValue(difference?.existing)}`),
+          element("span", "", `TeslaMate: ${comparisonValue(difference?.source)}`),
+        );
+        row.append(values, element("p", "", comparisonValue(difference?.interpretation)));
+        list.append(row);
+      });
+      differencesSection.append(list);
+    }
+    card.append(differencesSection);
+
+    const reasons = Array.isArray(item?.reasons) ? item.reasons.filter((reason) => typeof reason === "string" && reason.trim()) : [];
+    if (reasons.length) {
+      const reasonSection = element("section", "reconciliation-reasons");
+      reasonSection.append(element("h4", "", "Reasons returned"));
+      const list = element("ul", "");
+      reasons.forEach((reason) => list.append(element("li", "", reason)));
+      reasonSection.append(list);
+      card.append(reasonSection);
+    }
+    return card;
+  }
+
+  function renderReconciliation(payload) {
+    const content = el("reconciliation-content");
+    const items = payload.items;
+    content.replaceChildren();
+    (Array.isArray(payload.warnings) ? payload.warnings : [])
+      .filter((warning) => typeof warning === "string" && warning.trim())
+      .forEach((warning) => content.append(element("div", "notice", warning)));
+
+    if (!items.length) {
+      const empty = element("div", "empty-state reconciliation-empty");
+      empty.append(element("span", "empty-state__mark", "↔"));
+      empty.append(element("strong", "", "No records returned"));
+      empty.append(element("span", "", "The comparison response did not include any Spritmonitor records."));
+      content.append(empty);
+    } else {
+      const list = element("div", "reconciliation-list");
+      items.forEach((item, index) => list.append(renderReconciliationItem(item, index)));
+      content.append(list);
+    }
+    content.setAttribute("aria-busy", "false");
+    el("reconciliation-status").textContent = `Updated at ${new Intl.DateTimeFormat(currentLocale(), { hour: "2-digit", minute: "2-digit" }).format(new Date())} · ${numberLabel(items.length)} ${items.length === 1 ? "record" : "records"} returned`;
+  }
+
+  async function loadReconciliation() {
+    if (state.reconciliationLoading) return;
+    state.reconciliationLoading = true;
+    const button = el("refresh-reconciliation");
+    const content = el("reconciliation-content");
+    const status = el("reconciliation-status");
+    button.disabled = true;
+    button.classList.add("is-loading");
+    content.setAttribute("aria-busy", "true");
+    status.textContent = state.reconciliation ? "Refreshing comparison…" : "Loading comparison…";
+    if (!state.reconciliation) {
+      content.replaceChildren(element("div", "loading-state", "Loading existing records…"));
+      const loading = content.firstElementChild;
+      loading.prepend(element("span", "spinner"));
+      loading.firstElementChild.setAttribute("aria-hidden", "true");
+    }
+
+    try {
+      const payload = await request("/api/v1/reconciliation");
+      if (!Array.isArray(payload?.items)) throw new Error("The server returned an invalid comparison response.");
+      state.reconciliation = payload;
+      renderReconciliation(payload);
+    } catch {
+      content.setAttribute("aria-busy", "false");
+      if (state.reconciliation) {
+        renderReconciliation(state.reconciliation);
+        status.textContent = "Refresh failed · showing the last successful comparison";
+        content.prepend(element("div", "notice notice--error", "Could not refresh the comparison. Check your connection and try again."));
+      } else {
+        status.textContent = "Could not load comparison";
+        content.replaceChildren(element("div", "notice notice--error", "Could not load the comparison. Check your connection and try again."));
+      }
+    } finally {
+      state.reconciliationLoading = false;
+      button.disabled = false;
+      button.classList.remove("is-loading");
+    }
+  }
+
   async function loadPreview({ showLoading = false } = {}) {
     const status = el("preview-status");
     const list = el("candidate-list");
@@ -777,6 +952,7 @@
   });
 
   el("refresh-preview").addEventListener("click", () => loadPreview({ showLoading: true }));
+  el("refresh-reconciliation").addEventListener("click", loadReconciliation);
   el("tyres-form").addEventListener("submit", saveTyre);
   el("trailer-form").addEventListener("submit", saveTrailerDay);
   el("confirm-form").addEventListener("submit", writeCandidate);
@@ -794,5 +970,5 @@
   });
 
   updateTokenUi();
-  Promise.all([loadUiConfig(), loadPreview(), loadTyres(), loadTrailerDays()]);
+  Promise.all([loadUiConfig(), loadPreview(), loadReconciliation(), loadTyres(), loadTrailerDays()]);
 })();

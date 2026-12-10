@@ -86,6 +86,17 @@ def preview() -> dict:
         raise HTTPException(status_code=502, detail=f"Upstream request failed: {type(exc).__name__}") from exc
 
 
+@app.get("/api/v1/reconciliation")
+def reconciliation() -> dict:
+    try:
+        return sync.reconciliation()
+    except SyncError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        # Keep upstream exception text (which may contain URLs or credentials) out of responses.
+        raise HTTPException(status_code=502, detail=f"Upstream request failed: {type(exc).__name__}") from exc
+
+
 @app.get("/api/v1/tyres")
 def get_tires() -> dict:
     return {"items": store.tires()}

@@ -100,6 +100,8 @@ class TeslaMateReader(Protocol):
 class SpritmonitorClient(Protocol):
     def fuelings(self) -> list[dict[str, Any]]: ...
     def currencies(self) -> list[dict[str, Any]]: ...
+    def units(self) -> dict[str, Any]: ...
+    def vehicles(self) -> list[dict[str, Any]]: ...
     def add_fueling(self, values: dict[str, Any]) -> dict[str, Any]: ...
 
 
@@ -247,13 +249,19 @@ class SpritmonitorApi:
             page_ids = []
             for item in payload:
                 entry_id = item.get("id")
-                if entry_id is None:
-                    raise SyncError("Spritmonitor fueling is missing its documented id; duplicate check is unsafe")
-                normalized_id = str(entry_id)
-                if normalized_id in seen_ids:
-                    raise SyncError("Spritmonitor pagination returned a repeated entry id; refusing an incomplete snapshot")
-                seen_ids.add(normalized_id)
-                page_ids.append(normalized_id)
+                if entry_id is None or entry_id == "":
+                    # Keep malformed records available to read-only reconciliation. Their
+                    # identity is ambiguous; content fingerprints only help verify the page
+                    # head and are not used to deduplicate legitimate identical records.
+                    token = "missing-id:" + hashlib.sha256(json.dumps(
+                        item, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+                    ).encode("utf-8")).hexdigest()
+                else:
+                    token = "id:" + str(entry_id)
+                    if token in seen_ids:
+                        raise SyncError("Spritmonitor pagination returned a repeated entry id; refusing an incomplete snapshot")
+                    seen_ids.add(token)
+                page_ids.append(token)
             if first_page_ids is None:
                 first_page_ids = page_ids
             all_fuelings.extend(payload)
@@ -267,8 +275,18 @@ class SpritmonitorApi:
                 _raise_for_status_without_redirects(first_response)
                 first_payload = first_response.json()
                 if (not isinstance(first_payload, list) or len(first_payload) > limit
-                        or any(not isinstance(item, dict) or item.get("id") is None for item in first_payload)
-                        or [str(item["id"]) for item in first_payload] != first_page_ids):
+                        or any(not isinstance(item, dict) for item in first_payload)):
+                    raise SyncError("Spritmonitor entries changed during pagination; retry preview")
+                current_head_ids = []
+                for item in first_payload:
+                    if item.get("id") is None or item.get("id") == "":
+                        token = "missing-id:" + hashlib.sha256(json.dumps(
+                            item, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+                        ).encode("utf-8")).hexdigest()
+                    else:
+                        token = "id:" + str(item["id"])
+                    current_head_ids.append(token)
+                if current_head_ids != first_page_ids:
                     raise SyncError("Spritmonitor entries changed during pagination; retry preview")
                 return all_fuelings
             offset += len(payload)
@@ -287,6 +305,40 @@ class SpritmonitorApi:
             for item in payload
         ):
             raise SyncError("Spritmonitor currencies response did not match the documented id/name array")
+        return payload
+
+    def units(self) -> dict[str, Any]:
+        """Fetch and validate the official user-unit settings schema."""
+        response = self.session.get(f"{self.base_url}/units.json", headers=self.headers,
+                                    timeout=(5, 30), allow_redirects=False)
+        _raise_for_status_without_redirects(response)
+        payload = response.json()
+        valid = (
+            isinstance(payload, dict)
+            and isinstance(payload.get("currency"), int) and not isinstance(payload.get("currency"), bool)
+            and payload["currency"] >= 0
+            and isinstance(payload.get("volume"), int) and not isinstance(payload.get("volume"), bool)
+            and payload["volume"] in {1, 2, 3, 4}
+            and isinstance(payload.get("mass"), int) and not isinstance(payload.get("mass"), bool)
+            and payload["mass"] in {5, 6, 7}
+            and isinstance(payload.get("electricity"), int) and not isinstance(payload.get("electricity"), bool)
+            and payload["electricity"] in {8, 9, 10}
+        )
+        if not valid:
+            raise SyncError("Spritmonitor /units.json response did not match the official units schema")
+        return payload
+
+    def vehicles(self) -> list[dict[str, Any]]:
+        """Fetch vehicle metadata, whose documented tripunit is km or mi."""
+        response = self.session.get(f"{self.base_url}/vehicles.json", headers=self.headers,
+                                    timeout=(5, 30), allow_redirects=False)
+        _raise_for_status_without_redirects(response)
+        payload = response.json()
+        if not isinstance(payload, list) or any(
+            not isinstance(item, dict) or isinstance(item.get("id"), bool)
+            or not isinstance(item.get("id"), int) for item in payload
+        ):
+            raise SyncError("Spritmonitor /vehicles.json response did not match the official vehicle schema")
         return payload
 
     def add_fueling(self, values: dict[str, Any]) -> dict[str, Any]:
@@ -453,6 +505,322 @@ def _fueling_date(fueling: dict[str, Any]) -> date | None:
         except ValueError:
             continue
     return None
+
+
+def _reconciliation_number(value: Any) -> Decimal | None:
+    """Parse a finite API number without treating booleans as numeric values."""
+    if isinstance(value, bool):
+        return None
+    return _as_number(value)
+
+
+def _spritmonitor_attributes(fueling: dict[str, Any]) -> Any:
+    """Return only the recorded attribute value; do not infer historical attributes."""
+    return fueling.get("attributes")
+
+
+def _validate_unit_profile(value: Any) -> bool:
+    """Validate the published /units.json fields; this endpoint does not define distance units."""
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("currency"), int) and not isinstance(value.get("currency"), bool)
+        and value["currency"] >= 0
+        and isinstance(value.get("volume"), int) and not isinstance(value.get("volume"), bool)
+        and value["volume"] in {1, 2, 3, 4}
+        and isinstance(value.get("mass"), int) and not isinstance(value.get("mass"), bool)
+        and value["mass"] in {5, 6, 7}
+        and isinstance(value.get("electricity"), int) and not isinstance(value.get("electricity"), bool)
+        and value["electricity"] in {8, 9, 10}
+    )
+
+
+def _verified_spritmonitor_distance_unit(sm: SpritmonitorClient, vehicle_id: int) -> str | None:
+    """Verify the official units profile and the configured vehicle's documented tripunit."""
+    try:
+        unit_profile = sm.units()
+        if not _validate_unit_profile(unit_profile):
+            return None
+        vehicles = sm.vehicles()
+    except Exception:
+        # Keep upstream text (which may contain credentials/URLs) out of results and logs.
+        return None
+    if not isinstance(vehicles, list):
+        return None
+    matches = [vehicle for vehicle in vehicles
+               if isinstance(vehicle, dict) and vehicle.get("id") == vehicle_id
+               and not isinstance(vehicle.get("id"), bool)]
+    if len(matches) != 1:
+        return None
+    distance_unit = matches[0].get("tripunit")
+    return distance_unit if distance_unit in {"km", "mi"} else None
+
+
+def _reconciliation_item(fueling: dict[str, Any], group: dict[str, Any] | None,
+                         *, status: str, reasons: list[str], currency_verified: bool,
+                         configured_currency_id: int | None,
+                         configured_currency: str) -> dict[str, Any]:
+    existing = {
+        "id": fueling.get("id"),
+        "date": fueling.get("date"),
+        "odometer": fueling.get("odometer"),
+        "quantity": fueling.get("quantity"),
+        "quantityunitid": fueling.get("quantityunitid"),
+        "cost": fueling.get("cost"),
+        "currencyid": fueling.get("currencyid"),
+        "attributes": _spritmonitor_attributes(fueling),
+    }
+    teslamate = None
+    differences: list[dict[str, Any]] = []
+    if group is not None:
+        teslamate = {
+            "date": group.get("date"),
+            "odometer_km": group.get("odometer_km"),
+            "quantity_kwh": group.get("quantity_kwh"),
+            "price": group.get("price"),
+            "price_currency": configured_currency.strip().upper() if currency_verified and configured_currency else None,
+            "charge_ids": group.get("charge_ids", []),
+        }
+
+        old_day = _fueling_date(fueling)
+        group_days = set(group.get("dates", []))
+        if old_day is not None and old_day.isoformat() not in group_days:
+            differences.append({
+                "field": "date", "existing": old_day.isoformat(), "source": group.get("date"),
+                "interpretation": "dates differ; dates are compared exactly",
+            })
+
+        old_odo = _reconciliation_number(fueling.get("odometer"))
+        source_odo = _reconciliation_number(group.get("odometer_km"))
+        if old_odo is not None and source_odo is not None and abs(old_odo - source_odo) >= Decimal("0.5"):
+            differences.append({
+                "field": "odometer", "existing": str(old_odo), "source": str(source_odo),
+                "interpretation": "odometer identity uses nearest whole km (ROUND_HALF_UP); difference is at least 0.5 km",
+            })
+
+        old_quantity = _reconciliation_number(fueling.get("quantity"))
+        source_quantity = _reconciliation_number(group.get("quantity_kwh"))
+        quantity_is_kwh = (fueling.get("quantityunitid") == 5
+                           and not isinstance(fueling.get("quantityunitid"), bool))
+        if not quantity_is_kwh:
+            differences.append({
+                "field": "quantity", "existing": str(old_quantity) if old_quantity is not None else None,
+                "source": str(source_quantity) if source_quantity is not None else None,
+                "interpretation": f"not comparable: quantityunitid={fueling.get('quantityunitid')!r}; only official unit ID 5 is kWh",
+            })
+        elif old_quantity is None or old_quantity <= 0 or source_quantity is None:
+            differences.append({
+                "field": "quantity", "existing": str(old_quantity) if old_quantity is not None else None,
+                "source": str(source_quantity) if source_quantity is not None else None,
+                "interpretation": "not comparable: existing or TeslaMate energy quantity is unavailable, non-positive, or invalid",
+            })
+        elif abs(old_quantity - source_quantity) > Decimal("0.05"):
+            differences.append({
+                "field": "quantity", "existing": str(old_quantity), "source": str(source_quantity),
+                "interpretation": "difference exceeds the explicit 0.05 kWh comparison tolerance; TeslaMate energy is an estimate",
+            })
+
+        old_currency_id = fueling.get("currencyid")
+        old_cost = _reconciliation_number(fueling.get("cost"))
+        source_cost = _reconciliation_number(group.get("price"))
+        currency_comparable = (currency_verified and configured_currency_id is not None
+                               and not isinstance(old_currency_id, bool)
+                               and old_currency_id == configured_currency_id)
+        if not currency_comparable:
+            differences.append({
+                "field": "currency", "existing": old_currency_id,
+                "source": configured_currency_id if currency_verified else None,
+                "interpretation": "not comparable: Spritmonitor currency could not be verified as the TeslaMate cost currency",
+            })
+        elif old_cost is None or old_cost <= 0 or source_cost is None:
+            differences.append({
+                "field": "cost", "existing": str(old_cost) if old_cost is not None else None,
+                "source": str(source_cost) if source_cost is not None else None,
+                "interpretation": ("not comparable: existing Spritmonitor zero cost may mean free or missing; no meaning is inferred"
+                                    if old_cost == 0 else
+                                    "not comparable: existing or complete TeslaMate cost is unavailable/non-positive/invalid"),
+            })
+        elif abs(old_cost - source_cost) > Decimal("0.01"):
+            differences.append({
+                "field": "cost", "existing": str(old_cost), "source": str(source_cost),
+                "interpretation": "difference exceeds the explicit 0.01 currency-unit comparison tolerance",
+            })
+
+        # Spritmonitor attributes are historical user-entered facts. The current
+        # reconciliation cannot reliably reconstruct the exact interval they describe.
+        differences.append({
+            "field": "attributes", "existing": existing["attributes"], "source": None,
+            "interpretation": "not compared: tire/trailer attribution is not reliably known for this historical interval",
+        })
+
+    return {
+        "spritmonitor": existing,
+        "status": status,
+        "reasons": reasons,
+        "teslamate": teslamate,
+        "differences": differences,
+    }
+
+
+def build_reconciliation(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
+                         timezone_name: str, length_unit: str,
+                         currency_verified: bool, currency_id: int | None,
+                         currency_code: str, spritmonitor_distance_unit: str | None = None) -> dict[str, Any]:
+    """Compare source snapshots without creating candidates or mutating either service."""
+    normalized_charges = []
+    for item in charges:
+        row = dict(item)
+        row["units"] = {"unit_of_length": length_unit}
+        normalized_charges.append(row)
+    groups = make_groups(normalized_charges, timezone_name)
+    usable_groups = [group for group in groups if group.get("candidate_id")]
+    invalid_groups = [group for group in groups if not group.get("candidate_id")]
+    for group in usable_groups:
+        if isinstance(group.get("date"), date):
+            group["date"] = group["date"].isoformat()
+
+    # The API's /units.json contains configured currency/consumption units, not odometer
+    # units. Only the configured vehicle's official `tripunit` can establish km here.
+    distance_unit_verified = spritmonitor_distance_unit == "km"
+    # Index every actual charge date only when the Spritmonitor vehicle explicitly reports km.
+    by_identity: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for group in usable_groups if distance_unit_verified else []:
+        for day in group.get("dates", [group["date"]]):
+            by_identity.setdefault((day, group["odometer_km"]), []).append(group)
+
+    record_matches: list[list[dict[str, Any]]] = []
+    records_by_identity: dict[tuple[str, int], int] = {}
+    records_by_id: dict[str, int] = {}
+    for fueling in fuelings:
+        if fueling.get("id") is not None:
+            normalized_id = str(fueling["id"])
+            records_by_id[normalized_id] = records_by_id.get(normalized_id, 0) + 1
+        day = _fueling_date(fueling)
+        odometer = _reconciliation_number(fueling.get("odometer"))
+        identity = None
+        if day is not None and odometer is not None and odometer > 0:
+            rounded = int(odometer.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            identity = (day.isoformat(), rounded)
+            records_by_identity[identity] = records_by_identity.get(identity, 0) + 1
+        record_matches.append(by_identity.get(identity, []) if identity else [])
+
+    matched_group_ids: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for index, fueling in enumerate(fuelings):
+        day = _fueling_date(fueling)
+        odometer = _reconciliation_number(fueling.get("odometer"))
+        identity = None
+        if day is not None and odometer is not None and odometer > 0:
+            identity = (day.isoformat(), int(odometer.quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
+        candidates = record_matches[index]
+        reasons: list[str] = []
+        group = candidates[0] if len(candidates) == 1 else None
+        if not distance_unit_verified:
+            reasons.append(
+                "Spritmonitor vehicle reports miles; km matching is disabled without conversion"
+                if spritmonitor_distance_unit == "mi" else
+                "Spritmonitor odometer unit is not verified as km; date/km matching is disabled"
+            )
+
+        missing = []
+        if fueling.get("id") is None or fueling.get("id") == "" or isinstance(fueling.get("id"), bool):
+            missing.append("id")
+        if day is None:
+            missing.append("date")
+        if odometer is None or odometer <= 0:
+            missing.append("odometer")
+        if missing:
+            reasons.append("existing Spritmonitor record has missing or invalid " + ", ".join(missing))
+        duplicate_id = (fueling.get("id") is not None
+                        and records_by_id.get(str(fueling["id"]), 0) > 1)
+        duplicate_identity = bool(identity and records_by_identity.get(identity, 0) > 1)
+        if duplicate_id:
+            reasons.append("multiple Spritmonitor records share this record ID")
+        if duplicate_identity and not record_matches[index]:
+            reasons.append("multiple Spritmonitor records share this date and rounded kilometre")
+
+        if len(candidates) > 1:
+            reasons.append("multiple TeslaMate groups share this date and rounded kilometre; identity is ambiguous")
+        elif group is None and not missing and distance_unit_verified:
+            reasons.append("no TeslaMate completed-session group has this exact date and rounded kilometre")
+        elif group is not None:
+            duplicate_sm = duplicate_identity
+            if duplicate_sm:
+                reasons.append("multiple Spritmonitor records share this date and rounded kilometre")
+            if group.get("multi_session_group"):
+                reasons.append("TeslaMate group contains multiple sessions; overlap/double counting cannot be excluded")
+            if group.get("multi_day_group"):
+                reasons.append("TeslaMate group spans multiple dates; date attribution is ambiguous")
+            if group.get("energy_used_status") != "valid":
+                reasons.append("TeslaMate energy quantity is incomplete or invalid")
+            if group.get("cost_status") != "valid":
+                reasons.append("TeslaMate total cost is incomplete, invalid, or ambiguous")
+            if not currency_verified:
+                reasons.append("TeslaMate cost currency could not be verified against Spritmonitor")
+            quantity_is_kwh = (fueling.get("quantityunitid") == 5
+                               and not isinstance(fueling.get("quantityunitid"), bool))
+            if not quantity_is_kwh:
+                reasons.append("Spritmonitor quantityunitid is not the verified kWh ID 5; quantity comparison is withheld")
+            else:
+                old_quantity = _reconciliation_number(fueling.get("quantity"))
+                if group.get("energy_used_status") == "valid" and (old_quantity is None or old_quantity <= 0):
+                    reasons.append("existing Spritmonitor energy quantity is missing or invalid")
+            if fueling.get("currencyid") is None or isinstance(fueling.get("currencyid"), bool):
+                reasons.append("existing Spritmonitor currency ID is missing or invalid")
+            elif currency_verified and fueling.get("currencyid") != currency_id:
+                reasons.append("existing Spritmonitor currency ID differs from the verified TeslaMate cost currency")
+            old_cost = _reconciliation_number(fueling.get("cost"))
+            if old_cost is None or old_cost < 0:
+                reasons.append("existing Spritmonitor cost is missing or invalid")
+            elif old_cost == 0:
+                reasons.append("existing Spritmonitor zero cost is ambiguous between free and missing; no meaning is inferred")
+            if group.get("candidate_id"):
+                matched_group_ids.add(group["candidate_id"])
+
+        if group is not None:
+            # Unique date+km means a possible match, never proof of record identity.
+            if not reasons:
+                reasons.append("unique date+rounded-kilometre match is only a possible match, not proof of identity")
+                status = "matched"
+            else:
+                reasons.insert(0, "date+rounded-kilometre match is only a possible match, not proof of identity")
+                status = "ambiguous"
+        elif len(candidates) > 1 or missing or duplicate_id or duplicate_identity or not distance_unit_verified:
+            status = "ambiguous"
+        else:
+            status = "unmatched"
+        items.append(_reconciliation_item(
+            fueling, group, status=status, reasons=reasons, currency_verified=currency_verified,
+            configured_currency_id=currency_id, configured_currency=currency_code,
+        ))
+
+    warnings = [
+        "TeslaMate charge_energy_used is an estimate, not a physical meter measurement; the inspected API can use charge_energy_added as a fallback and does not expose which input supplied the value.",
+        "A unique exact date plus rounded-kilometre match is only a possible record match, not proof of identity.",
+        "Date matching is exact; odometer matching rounds to whole km using ROUND_HALF_UP. Quantity tolerance is 0.05 kWh and cost tolerance is 0.01 currency units.",
+        "Tire and trailer attributes are not inferred or treated as errors when historical attribution is unknown.",
+    ]
+    if length_unit == "mi":
+        warnings.append("TeslaMate odometer values were reported in miles and converted to km using 1.609344 before matching.")
+    if spritmonitor_distance_unit == "km":
+        warnings.append("Spritmonitor /units.json profile and matching /vehicles.json tripunit=km were validated; odometer comparison is enabled.")
+    elif spritmonitor_distance_unit == "mi":
+        warnings.append("Spritmonitor vehicle tripunit=mi; odometer comparison is disabled (no conversion or unit guessing).")
+    else:
+        warnings.append("Spritmonitor /units.json profile or matching /vehicles.json tripunit could not be validated; odometer comparison is disabled (no guessing).")
+    if not currency_verified:
+        warnings.append("TeslaMate cost currency was not verified against Spritmonitor; cost/currency comparisons are withheld.")
+    if any(fueling.get("id") is None or fueling.get("id") == "" or isinstance(fueling.get("id"), bool)
+           for fueling in fuelings):
+        warnings.append("At least one Spritmonitor record has no ID; that record is ambiguous and pagination cannot deduplicate it by identity.")
+    if distance_unit_verified:
+        unmatched_group_count = sum(group["candidate_id"] not in matched_group_ids for group in usable_groups)
+        if unmatched_group_count:
+            warnings.append(f"{unmatched_group_count} potential TeslaMate group(s) have no possible Spritmonitor match.")
+    elif usable_groups:
+        warnings.append(f"{len(usable_groups)} TeslaMate group(s) were not assessed because Spritmonitor odometer units were not verified as km.")
+    if invalid_groups:
+        warnings.append(f"{len(invalid_groups)} TeslaMate charge group(s) have invalid or incomplete ID/date/odometer and were not matchable.")
+    return {"items": items, "warnings": warnings}
 
 
 def _candidate_id(odometer: int) -> str:
@@ -890,6 +1258,19 @@ class Synchronizer:
             length_unit = tm.length_unit or ""
         return build_preview(charges, fuelings, self.store, self.settings, length_unit,
                              currency_verified, currency_error)
+
+    def reconciliation(self) -> dict[str, Any]:
+        """Read both paginated sources and compare records; this method never writes."""
+        tm, sm = self._clients()
+        charges = tm.charges()
+        fuelings = sm.fuelings()
+        currency_verified, _currency_error = self._verify_currency(sm)
+        spritmonitor_distance_unit = _verified_spritmonitor_distance_unit(sm, self.settings.sm_vehicle_id)
+        length_unit = tm.length_unit if isinstance(tm, TeslaMateApi) else "km"
+        return build_reconciliation(
+            charges, fuelings, self.settings.timezone, length_unit or "", currency_verified,
+            self.settings.sm_currency_id, self.settings.teslamate_cost_currency, spritmonitor_distance_unit,
+        )
 
     def write(self, candidate_id: str, fingerprint: str, confirmed: bool) -> dict[str, Any]:
         if not confirmed:

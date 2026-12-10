@@ -4,6 +4,8 @@ An experimental, self-hosted Docker service for comparing TeslaMateApi charging 
 
 **Preview software:** verify results before writing. There is no automatic background import; each eligible entry requires confirmation. Existing Spritmonitor entries are not modified.
 
+The read-only comparison lists existing Spritmonitor entries alongside possible TeslaMate matches and differences. A matching date and rounded odometer are not proof of identity; unknown units, overlapping sessions and incomplete data are flagged for review. Tire and trailer history cannot be reconstructed reliably and is not automatically judged incorrect.
+
 ## Safety and limitations
 
 - TeslaMate costs are summed only when every session in a group has a known positive cost. TeslaMateApi reports both missing and zero costs as zero, so a zero amount requires manual review. Missing costs and unverified currencies prevent writing. The source currency must be configured explicitly; the Spritmonitor currency ID is verified against its API. Cost is sent as a total, not a unit price.

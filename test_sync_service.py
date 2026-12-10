@@ -8,7 +8,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from sync_service import (Settings, StateStore, SpritmonitorApi, SyncError, Synchronizer, TeslaMateApi,
-                          StrictAllowedHostMiddleware, UnsafeWrite, build_preview, make_groups)
+                          StrictAllowedHostMiddleware, UnsafeWrite, build_preview, build_reconciliation,
+                          make_groups)
 
 
 def settings(tmp_path):
@@ -175,12 +176,16 @@ class FakeTeslaMate:
 
 
 class FakeSpritmonitor:
-    def __init__(self, fuelings=None, fail=False, currencies=None):
+    def __init__(self, fuelings=None, fail=False, currencies=None, units=None, vehicles=None):
         self._fuelings = fuelings or []
         self.fail = fail
         self._currencies = currencies if currencies is not None else [
             {"id": 0, "name": "EUR"}, {"id": 1, "name": "USD"}
         ]
+        self._units = units if units is not None else {
+            "currency": 0, "volume": 2, "mass": 6, "electricity": 9,
+        }
+        self._vehicles = vehicles if vehicles is not None else [{"id": 2, "tripunit": "km"}]
         self.writes = []
 
     def fuelings(self):
@@ -188,6 +193,12 @@ class FakeSpritmonitor:
 
     def currencies(self):
         return self._currencies
+
+    def units(self):
+        return self._units
+
+    def vehicles(self):
+        return self._vehicles
 
     def add_fueling(self, values):
         self.writes.append(values.copy())
@@ -342,6 +353,26 @@ def test_currency_verification_accepts_eur_name_alias_from_currency_schema(tmp_p
 
     assert item["price_currency_verified"] is True
     assert item["status"] == "eligible_for_explicit_write"
+
+
+def test_spritmonitor_official_read_only_units_and_vehicle_unit_schemas():
+    profile = {"currency": 0, "volume": 2, "mass": 6, "electricity": 9}
+    session = RecordingSession(lambda url, _kwargs: (
+        profile if url.endswith("/units.json") else [{"id": 7, "tripunit": "mi"}]
+    ))
+    client = SpritmonitorApi("https://api.spritmonitor.de/v1", 7, "token", "app", session)
+
+    assert client.units() == profile
+    assert client.vehicles() == [{"id": 7, "tripunit": "mi"}]
+    assert [call[0].rsplit("/", 1)[-1] for call in session.calls] == ["units.json", "vehicles.json"]
+    assert all(call[1]["allow_redirects"] is False for call in session.calls)
+
+    invalid_profile = SpritmonitorApi(
+        "https://api.spritmonitor.de/v1", 7, "token", "app",
+        RecordingSession(lambda _url, _kwargs: {**profile, "electricity": 11}),
+    )
+    with pytest.raises(SyncError, match="official units schema"):
+        invalid_profile.units()
 
 
 def test_next_candidate_becomes_writable_after_success_and_refreshed_history(tmp_path):
@@ -756,6 +787,16 @@ def test_spritmonitor_pagination_fails_closed_on_duplicates_or_snapshot_change()
         SpritmonitorApi("https://api.spritmonitor.de/v1", 7, "secret", "app", changed).fuelings()
 
 
+def test_spritmonitor_pagination_preserves_records_missing_ids_for_reconciliation():
+    missing_id_record = {"date": "01.05.2026", "odometer": 50000}
+    session = RecordingSession(lambda _url, kwargs:
+                               [missing_id_record] if kwargs["params"]["offset"] == 0 else [])
+
+    fuelings = SpritmonitorApi("https://api.spritmonitor.de/v1", 7, "secret", "app", session).fuelings()
+
+    assert fuelings == [missing_id_record]
+
+
 def test_existing_trailer_positive_only_state_migrates_as_confirmed_yes(tmp_path):
     path = tmp_path / "old.sqlite3"
     with sqlite3.connect(path) as db:
@@ -765,3 +806,177 @@ def test_existing_trailer_positive_only_state_migrates_as_confirmed_yes(tmp_path
     store = StateStore(str(path))
     assert store.trailer_days() == [{"date": "2026-05-01", "trailer": True}]
     assert store.write_status("absent") is None
+
+
+def test_reconciliation_unique_date_km_is_only_a_possible_match_and_read_only(tmp_path):
+    cfg = settings(tmp_path)
+    sm = FakeSpritmonitor([{
+        "id": 8, "date": "01.05.2026", "odometer": 50000,
+        "quantity": "10.02", "quantityunitid": 5, "cost": "10.00", "currencyid": 0,
+        "attributes": "wintertires",
+    }])
+    sync = Synchronizer(cfg, StateStore(cfg.database_path), FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 10, cost="10.00"),
+    ]), sm)
+
+    result = sync.reconciliation()
+
+    assert list(result) == ["items", "warnings"]
+    assert len(result["items"]) == 1
+    item = result["items"][0]
+    assert item["status"] == "matched"
+    assert "only a possible match" in " ".join(item["reasons"])
+    assert item["spritmonitor"] == {
+        "id": 8, "date": "01.05.2026", "odometer": 50000,
+        "quantity": "10.02", "quantityunitid": 5, "cost": "10.00", "currencyid": 0,
+        "attributes": "wintertires",
+    }
+    assert item["teslamate"] == {
+        "date": "2026-05-01", "odometer_km": 50000, "quantity_kwh": 10.0,
+        "price": 10.0, "price_currency": "EUR", "charge_ids": ["1"],
+    }
+    assert any(d["field"] == "attributes" and "not compared" in d["interpretation"]
+               for d in item["differences"])
+    assert sm.writes == []
+
+
+def test_reconciliation_duplicate_records_and_multi_session_are_ambiguous(tmp_path):
+    cfg = settings(tmp_path)
+    fueling = {"id": 8, "date": "01.05.2026", "odometer": 50000,
+               "quantity": 20, "quantityunitid": 5, "cost": 10, "currencyid": 0}
+    result = build_reconciliation(
+        [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+         charge(2, "2026-05-01T10:00:00+02:00", 50000, 10)],
+        [fueling, {**fueling, "id": 9}], "UTC", "km", True, 0, "EUR", "km",
+    )
+
+    assert [item["status"] for item in result["items"]] == ["ambiguous", "ambiguous"]
+    assert all("multiple Spritmonitor records" in " ".join(item["reasons"])
+               for item in result["items"])
+    assert all("multiple sessions" in " ".join(item["reasons"]) for item in result["items"])
+
+
+def test_reconciliation_multi_day_same_kilometer_group_is_ambiguous():
+    result = build_reconciliation(
+        [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+         charge(2, "2026-05-02T09:00:00+02:00", 50000, 10,
+                end="2026-05-02T11:00:00+02:00")],
+        [{"id": 8, "date": "02.05.2026", "odometer": 50000,
+          "quantity": 20, "quantityunitid": 5, "cost": 20, "currencyid": 0}],
+        "UTC", "km", True, 0, "EUR", "km",
+    )
+
+    item = result["items"][0]
+    assert item["status"] == "ambiguous"
+    assert item["teslamate"]["date"] == "2026-05-01"
+    assert "spans multiple dates" in " ".join(item["reasons"])
+
+
+def test_reconciliation_compares_cost_only_when_existing_currency_id_matches_verified_currency():
+    result = build_reconciliation(
+        [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10, cost="10.00")],
+        [{"id": 8, "date": "01.05.2026", "odometer": 50000,
+          "quantity": 10, "quantityunitid": 5, "cost": 10, "currencyid": 1}],
+        "UTC", "km", True, 0, "EUR", "km",
+    )
+
+    item = result["items"][0]
+    assert item["status"] == "ambiguous"
+    assert item["teslamate"]["price_currency"] == "EUR"
+    assert "differs from the verified" in " ".join(item["reasons"])
+    assert any(d["field"] == "currency" and d["existing"] == 1 and d["source"] == 0
+               for d in item["differences"])
+
+
+def test_reconciliation_no_match_invalid_existing_and_teslamate_only_group_are_visible():
+    charges = [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)]
+    result = build_reconciliation(charges, [
+        {"id": 8, "date": "02.05.2026", "odometer": 50000},
+        {"id": None, "date": "not-a-date", "odometer": None},
+    ], "UTC", "km", True, 0, "EUR", "km")
+
+    assert [item["status"] for item in result["items"]] == ["unmatched", "ambiguous"]
+    assert result["items"][0]["teslamate"] is None
+    assert "no TeslaMate completed-session group" in " ".join(result["items"][0]["reasons"])
+    assert "missing or invalid id, date, odometer" in " ".join(result["items"][1]["reasons"])
+    assert any("potential TeslaMate group(s)" in warning for warning in result["warnings"])
+    assert all("2026-05-01" not in warning and "50000" not in warning for warning in result["warnings"])
+
+
+def test_reconciliation_requires_kwh_quantityunit_and_verified_spritmonitor_km(tmp_path):
+    charge_row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10, cost="10.00")
+    fueling = {"id": 8, "date": "01.05.2026", "odometer": 50000,
+               "quantity": 10, "quantityunitid": 1, "cost": 10, "currencyid": 0}
+
+    wrong_quantity_unit = build_reconciliation(
+        [charge_row], [fueling], "UTC", "km", True, 0, "EUR", "km",
+    )["items"][0]
+    assert wrong_quantity_unit["status"] == "ambiguous"
+    assert any(d["field"] == "quantity" and "only official unit ID 5 is kWh" in d["interpretation"]
+               for d in wrong_quantity_unit["differences"])
+
+    for unit in (None, "mi", "unexpected"):
+        result = build_reconciliation([charge_row], [fueling], "UTC", "km", True, 0, "EUR", unit)
+        assert result["items"][0]["status"] == "ambiguous"
+        assert result["items"][0]["teslamate"] is None
+        assert any("odometer comparison is disabled" in warning for warning in result["warnings"])
+
+
+def test_reconciliation_service_validates_vehicle_km_and_blocks_mile_or_unknown_units(tmp_path):
+    cfg = settings(tmp_path)
+    records = [{"id": 8, "date": "01.05.2026", "odometer": 50000,
+                "quantity": 10, "quantityunitid": 5, "cost": 10, "currencyid": 0}]
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10, cost="10")])
+    km_sm = FakeSpritmonitor(records, vehicles=[{"id": 2, "tripunit": "km"}])
+    km_result = Synchronizer(cfg, StateStore(cfg.database_path), tm, km_sm).reconciliation()
+    assert km_result["items"][0]["status"] == "matched"
+
+    for unit in ("mi", "miles", None):
+        sm = FakeSpritmonitor(records, vehicles=[{"id": 2, "tripunit": unit}])
+        result = Synchronizer(cfg, StateStore(cfg.database_path), tm, sm).reconciliation()
+        assert result["items"][0]["status"] == "ambiguous"
+        assert result["items"][0]["teslamate"] is None
+        assert any("odometer comparison is disabled" in warning for warning in result["warnings"])
+
+    malformed_units = FakeSpritmonitor(records, units={"currency": 0, "volume": 2})
+    result = Synchronizer(cfg, StateStore(cfg.database_path), tm, malformed_units).reconciliation()
+    assert result["items"][0]["status"] == "ambiguous"
+    assert result["items"][0]["teslamate"] is None
+
+
+def test_reconciliation_null_energy_cost_currency_and_unknown_attributes_are_cautious():
+    result = build_reconciliation(
+        [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10,
+                energy_used=None, cost="0")],
+        [{"id": 8, "date": "01.05.2026", "odometer": 50000,
+          "quantity": None, "quantityunitid": None, "cost": None, "currencyid": None, "attributes": None}],
+        "UTC", "km", False, None, "", "km",
+    )
+
+    item = result["items"][0]
+    assert item["status"] == "ambiguous"
+    assert item["teslamate"]["quantity_kwh"] is None
+    assert item["teslamate"]["price"] is None
+    assert item["teslamate"]["price_currency"] is None
+    assert any(d["field"] == "currency" and "not comparable" in d["interpretation"]
+               for d in item["differences"])
+    assert any("not reliably known" in d["interpretation"] for d in item["differences"]
+               if d["field"] == "attributes")
+    assert any("currency was not verified" in warning for warning in result["warnings"])
+
+
+def test_reconciliation_converts_known_miles_and_rejects_unknown_unit_without_writing(tmp_path):
+    cfg = settings(tmp_path)
+    sm = FakeSpritmonitor([{"id": 8, "date": "01.05.2026", "odometer": 31068,
+                           "quantity": 10, "quantityunitid": 5, "cost": 10, "currencyid": 0}])
+    sync = Synchronizer(cfg, StateStore(cfg.database_path), FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 19305, 10),
+    ]), sm)
+    converted = build_reconciliation(sync.teslamate.charges(), sm.fuelings(), "UTC", "mi", True, 0, "EUR", "km")
+    assert converted["items"][0]["status"] == "matched"
+    assert converted["items"][0]["teslamate"]["odometer_km"] == 31068
+    assert any("converted to km" in warning for warning in converted["warnings"])
+
+    with pytest.raises(SyncError, match="Unknown TeslaMate odometer unit"):
+        build_reconciliation(sync.teslamate.charges(), sm.fuelings(), "UTC", "yards", True, 0, "EUR", "km")
+    assert sm.writes == []

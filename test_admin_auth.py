@@ -103,3 +103,41 @@ def test_ui_config_opt_in_does_not_bypass_admin_token(admin_client, monkeypatch)
     assert config.status_code == 200
     assert config.json() == {"proxy_managed_auth": True}
     assert protected.status_code == 401
+
+
+def test_reconciliation_get_is_read_only_and_uses_existing_host_security(admin_client, monkeypatch):
+    client, module, _token = admin_client
+
+    class ReadOnlySync:
+        def __init__(self):
+            self.called = False
+
+        def reconciliation(self):
+            self.called = True
+            return {"items": [], "warnings": ["synthetic"]}
+
+    sync = ReadOnlySync()
+    monkeypatch.setattr(module, "sync", sync)
+
+    response = client.get("/api/v1/reconciliation")
+    rejected_host = client.get("/api/v1/reconciliation", headers={"host": "attacker.example"})
+
+    assert response.status_code == 200
+    assert response.json() == {"items": [], "warnings": ["synthetic"]}
+    assert sync.called is True
+    assert rejected_host.status_code == 400
+
+
+def test_reconciliation_upstream_failure_does_not_expose_exception_text(admin_client, monkeypatch):
+    client, module, _token = admin_client
+
+    class FailingSync:
+        def reconciliation(self):
+            raise RuntimeError("secret-token-at-private-upstream")
+
+    monkeypatch.setattr(module, "sync", FailingSync())
+    response = client.get("/api/v1/reconciliation")
+
+    assert response.status_code == 502
+    assert "secret-token-at-private-upstream" not in response.text
+    assert response.json()["detail"] == "Upstream request failed: RuntimeError"
