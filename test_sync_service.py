@@ -164,8 +164,43 @@ def test_trailer_confirmation_covers_every_day_since_previous_spritmonitor_entry
     store.clear_trailer_day(date(2026, 5, 2))
     unchecked = build_preview([next_charge], [previous], store, cfg)["items"][0]
     assert unchecked["trailer_period"]["missing_days"] == ["2026-05-02"]
-    assert unchecked["trailer"] is None
-    assert unchecked["status"] == "review_required"
+    assert unchecked["trailer"] is False
+    assert unchecked["status"] == "eligible_for_explicit_write"
+
+
+def test_unrecorded_trailer_days_default_to_no_and_only_in_period_yes_counts(tmp_path):
+    cfg, store = settings(tmp_path), StateStore(str(tmp_path / "sync.sqlite3"))
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    previous = {"id": 8, "date": "30.04.2026", "odometer": 49900}
+    next_charge = charge(1, "2026-05-03T09:00:00+02:00", 50000, 10)
+
+    no_data = build_preview([next_charge], [previous], store, cfg)["items"][0]
+    assert no_data["trailer"] is False
+    assert no_data["status"] == "eligible_for_explicit_write"
+    assert no_data["trailer_period"]["missing_days"] == [
+        "2026-05-01", "2026-05-02", "2026-05-03"
+    ]
+
+    # A positive day outside the interval does not affect this charge.
+    store.set_trailer_day(date(2026, 4, 30), True)
+    store.set_trailer_day(date(2026, 5, 4), True)
+    outside = build_preview([next_charge], [previous], store, cfg)["items"][0]
+    assert outside["trailer"] is False
+
+    # Explicit no remains stored, while any affirmative day inside the full interval wins.
+    store.set_trailer_day(date(2026, 5, 1), False)
+    store.set_trailer_day(date(2026, 5, 2), True)
+    assert {row["date"]: row["trailer"] for row in store.trailer_days()}["2026-05-01"] is False
+    inside = build_preview([next_charge], [previous], store, cfg)["items"][0]
+    assert inside["trailer"] is True
+    assert "trailer" in inside["attributes"]
+    assert inside["write_fingerprint"] != no_data["write_fingerprint"]
+
+    # Removing the sole in-period yes makes the period default back to no.
+    store.clear_trailer_day(date(2026, 5, 2))
+    removed = build_preview([next_charge], [previous], store, cfg)["items"][0]
+    assert removed["trailer"] is False
+    assert removed["status"] == "eligible_for_explicit_write"
 
 
 def test_same_odometer_group_stays_visible_and_reports_growth_after_write(tmp_path):

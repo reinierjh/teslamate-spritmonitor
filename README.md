@@ -7,7 +7,7 @@ Experimentele, zelfstandige Docker-dienst voor het vergelijken van TeslaMateApi-
 ## Veiligheid en beperkingen
 
 - De laatste bestaande Spritmonitor-registratie en mogelijke duplicaten worden niet automatisch aangepast. Controleer deze handmatig; een later toegevoegde sessie bij dezelfde kilometerstand vereist eveneens handmatige controle.
-- De dienst vraagt voor iedere dag tussen registraties expliciet of met een aanhanger is gereden; onbekend is niet hetzelfde als nee. Registreer ook het bandtype met ingangsdatum. Onvolledige of onzekere gegevens blokkeren schrijven.
+- Registreer alleen dagen waarop met een aanhanger is gereden; niet-gemelde dagen gelden als nee. Registreer ook het bandtype met ingangsdatum. Onvolledige of onzekere gegevens blokkeren schrijven.
 - Kosten worden niet overgenomen. Energie is `charge_energy_added` (accu), niet noodzakelijk de energie gemeten door de laadpaal. Meerdere dagen of andere twijfelgevallen kunnen handmatige afhandeling vereisen.
 - Een onzekere schrijfpoging wordt vergrendeld tegen opnieuw proberen. Controleer Spritmonitor zelf; een foutmelding betekent niet altijd dat er niets is opgeslagen.
 - De lokale SQLite-database bevat gebruiksgegevens en een schrijflogboek. Maak hiervan een veilige back-up; verwijderen kan duplicaatbeveiliging aantasten. Verplaats of publiceer geen `.env` of database.

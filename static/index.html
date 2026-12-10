@@ -132,22 +132,17 @@
               <section class="setting-block setting-block--last" aria-labelledby="trailer-title">
                 <div class="setting-title-row">
                   <span class="setting-icon setting-icon--trailer" aria-hidden="true">↗</span>
-                  <div><h3 id="trailer-title">Aanhanger per dag</h3><p>Leg voor elke dag Ja of Nee vast</p></div>
+                  <div><h3 id="trailer-title">Aanhangerdagen</h3><p>Noteer alleen dagen met aanhanger</p></div>
                 </div>
-                <form id="trailer-form" class="setting-form setting-form--inline">
-                  <label class="field-label" for="trailer-date">Datum</label>
+                <p class="trailer-default-note">Alleen dagen waarop je de aanhanger hebt gebruikt voeg je toe. <strong>Elke niet-gemelde dag geldt automatisch als Nee.</strong></p>
+                <form id="trailer-form" class="setting-form">
+                  <label class="field-label" for="trailer-date">Datum van aanhangergebruik</label>
                   <input id="trailer-date" name="date" type="date" required>
-                  <label class="field-label" for="trailer-choice">Was er die dag een aanhanger?</label>
-                  <select id="trailer-choice" name="trailer" required>
-                    <option value="" selected disabled>Kies Ja of Nee…</option>
-                    <option value="true">Ja — er was een aanhanger</option>
-                    <option value="false">Nee — geen aanhanger</option>
-                  </select>
-                  <button class="button button--dark button--full" type="submit">Dagstatus opslaan <span aria-hidden="true">↗</span></button>
+                  <button class="button button--dark button--full" type="submit">Aanhangerdag toevoegen <span aria-hidden="true">↗</span></button>
                 </form>
-                <div class="history-heading"><span>BEVESTIGDE DAGEN</span><span id="trailer-count">—</span></div>
+                <div class="history-heading"><span>DAGEN MET AANHANGER</span><span id="trailer-count">—</span></div>
                 <div id="trailer-days" class="trailer-list"><p class="list-placeholder">Laden…</p></div>
-                <p class="setting-footnote">Ja én Nee zijn bevestigde antwoorden. Wissen maakt de status weer onbekend — dat is niet hetzelfde als Nee.</p>
+                <p class="setting-footnote">Verwijder een datum als er die dag toch geen aanhanger is gebruikt; die dag geldt daarna als Nee.</p>
               </section>
             </section>
           </aside>

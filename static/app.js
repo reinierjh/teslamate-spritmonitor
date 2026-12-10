@@ -31,7 +31,7 @@
     ["existing Spritmonitor odometer history is inconsistent with dates", "De kilometerstanden in Spritmonitor lopen niet logisch op met de datums. Controleer de historie voordat je verdergaat."],
     ["same odometer spans multiple dates; date/tire/trailer attribution is uncertain", "Dezelfde kilometerstand komt op meerdere dagen voor. De juiste datum, banden en aanhanger zijn daardoor onzeker."],
     ["no tire type configured for this effective date", "Voor deze datum is geen bandtype ingesteld."],
-    ["trailer use is not explicitly confirmed for every day since the previous Spritmonitor entry", "Aanhangergebruik is nog niet met Ja of Nee bevestigd voor iedere dag sinds de vorige Spritmonitor-registratie."],
+    ["trailer use is not explicitly confirmed for every day since the previous Spritmonitor entry", "Alleen dagen waarop een aanhanger is gebruikt worden vastgelegd; niet-gemelde dagen gelden als Nee."],
     ["existing latest-entry boundary is uncertain", "De grens met de meest recente Spritmonitor-registratie is onzeker."],
     ["charge is not strictly after the latest Spritmonitor record", "Deze laadbeurt valt niet aantoonbaar na de meest recente Spritmonitor-registratie."],
     ["no previous odometer exists to calculate trip distance", "Er is geen eerdere kilometerstand om de gereden afstand te berekenen."],
@@ -64,6 +64,16 @@
     return Number.isNaN(parsed.getTime())
       ? String(value)
       : new Intl.DateTimeFormat("nl-NL", { day: "numeric", month: "long", year: "numeric" }).format(parsed);
+  }
+
+  function isValidDate(value) {
+    const match = String(value || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match) return false;
+    const parsed = new Date(`${match[1]}-${match[2]}-${match[3]}T12:00:00Z`);
+    return !Number.isNaN(parsed.getTime())
+      && parsed.getUTCFullYear() === Number(match[1])
+      && parsed.getUTCMonth() + 1 === Number(match[2])
+      && parsed.getUTCDate() === Number(match[3]);
   }
 
   function numberLabel(value, maximumFractionDigits = 0) {
@@ -191,38 +201,30 @@
     const period = candidate.trailer_period;
     if (!period || typeof period !== "object") return null;
 
-    const known = period.confirmed === true && typeof period.trailer === "boolean";
-    const status = !known ? "Onbekend" : period.trailer ? "Ja" : "Nee";
-    const kind = !known ? "unknown" : period.trailer ? "yes" : "no";
+    const endDate = period.end_inclusive || candidate.date;
+    const knownPeriod = isValidDate(period.start_exclusive)
+      && isValidDate(endDate)
+      && period.start_exclusive < endDate;
+    const hasTrailerDay = knownPeriod && period.trailer === true;
+    const status = !knownPeriod ? "Onbekend" : hasTrailerDay ? "Ja" : "Nee";
+    const kind = !knownPeriod ? "unknown" : hasTrailerDay ? "yes" : "no";
     const panel = element("div", `trailer-period trailer-period--${kind}`);
     const top = element("div", "trailer-period__top");
     top.append(element("span", "trailer-period__label", "Aanhanger in dit traject"));
     top.append(element("strong", "trailer-period__status", status));
     panel.append(top);
 
-    let description;
-    if (known && period.trailer) {
-      description = "Voor minstens één dag in deze periode is Ja bevestigd.";
-    } else if (known) {
-      description = "Voor iedere dag in deze periode is Nee bevestigd.";
-    } else if (!period.start_exclusive) {
-      description = "Onbekend: er is geen eerdere Spritmonitor-registratie om deze periode vanaf af te bakenen.";
-    } else {
-      description = "Onbekend: bevestig voor iedere dag in deze periode Ja of Nee.";
-    }
+    const description = !knownPeriod
+      ? "Er is geen geldige eerdere Spritmonitor-registratie bekend om dit traject af te bakenen."
+      : hasTrailerDay
+        ? "In deze periode is minstens één aanhangerdag toegevoegd."
+        : "Geen aanhangerdag gemeld; niet-gemelde dagen gelden als Nee.";
     panel.append(element("p", "trailer-period__copy", description));
 
-    if (period.start_exclusive) {
-      panel.append(element("p", "trailer-period__range", `Periode: na ${dateLabel(period.start_exclusive)} t/m ${dateLabel(period.end_inclusive || candidate.date)}.`));
+    if (knownPeriod) {
+      panel.append(element("p", "trailer-period__range", `Periode: na ${dateLabel(period.start_exclusive)} t/m ${dateLabel(endDate)}.`));
     }
-    const missing = Array.isArray(period.missing_days) ? period.missing_days : [];
-    if (missing.length) {
-      const examples = missing.slice(0, 3).map((day) => dateLabel(day)).join(", ");
-      const remainder = missing.length > 3 ? ` en ${missing.length - 3} andere` : "";
-      const count = missing.length === 1 ? "Nog 1 onbekende dag" : `Nog ${missing.length} onbekende dagen`;
-      panel.append(element("p", "trailer-period__missing", `${count}: ${examples}${remainder}.`));
-    }
-    const link = element("a", "trailer-period__link", "Dagstatus beheren ↗");
+    const link = element("a", "trailer-period__link", "Aanhangerdagen beheren ↗");
     link.href = "#trailer-title";
     panel.append(link);
     return panel;
@@ -272,6 +274,14 @@
     appendMetric(metrics, "Geladen", candidate.quantity_kwh === undefined ? "—" : `${numberLabel(candidate.quantity_kwh, 3)} kWh`);
     appendMetric(metrics, "Kenmerken", attributes, "metric--attributes");
     body.append(metrics);
+
+    if (candidate.status === "review_required") {
+      body.append(element(
+        "p",
+        "candidate-distance-note",
+        "De getoonde afstand is voorlopig en berekend vanaf de laatste bestaande Spritmonitor-laadbeurt. Na het schrijven van een eerdere kandidaat wordt deze afstand opnieuw berekend zodra je de preview vernieuwt.",
+      ));
+    }
 
     const trailerPeriod = renderTrailerPeriod(candidate);
     if (trailerPeriod) body.append(trailerPeriod);
@@ -387,24 +397,23 @@
       const payload = await request("/api/v1/trailer-days");
       state.trailerDays = Array.isArray(payload?.items)
         ? payload.items
-            .filter((item) => item && typeof item.date === "string")
-            .map((item) => ({ date: item.date, trailer: item.trailer === true ? true : item.trailer === false ? false : null }))
+            // Historical false records are redundant: an unlisted date now means no trailer.
+            .filter((item) => item && typeof item.date === "string" && item.trailer === true)
+            .map((item) => ({ date: item.date, trailer: true }))
         : [];
       list.replaceChildren();
       el("trailer-count").textContent = String(state.trailerDays.length).padStart(2, "0");
       if (!state.trailerDays.length) {
-        list.append(element("p", "list-placeholder", "Nog geen dagen bevestigd. Niet-geregistreerde datums zijn onbekend."));
+        list.append(element("p", "list-placeholder", "Nog geen aanhangerdagen toegevoegd. Alle niet-gemelde dagen gelden als Nee."));
       } else {
         state.trailerDays.forEach((day) => {
           const row = element("div", "trailer-row");
           row.append(element("time", "", dateLabel(day.date)));
-          const status = day.trailer === true ? "Ja · aanhanger" : day.trailer === false ? "Nee · geen aanhanger" : "Onbekend";
-          const statusKind = day.trailer === true ? "yes" : day.trailer === false ? "no" : "unknown";
-          row.append(element("span", `trailer-day-status trailer-day-status--${statusKind}`, status));
-          const remove = element("button", "remove-day", "Wissen");
+          row.append(element("span", "trailer-day-status trailer-day-status--yes", "Aanhanger gebruikt"));
+          const remove = element("button", "remove-day", "Verwijder");
           remove.type = "button";
-          remove.setAttribute("aria-label", `Status voor ${dateLabel(day.date)} wissen; daarna is deze onbekend`);
-          remove.title = "Wissen maakt de status onbekend";
+          remove.setAttribute("aria-label", `Aanhangerdag ${dateLabel(day.date)} verwijderen; daarna geldt Nee`);
+          remove.title = "Verwijderen betekent dat deze dag als Nee geldt";
           remove.addEventListener("click", () => removeTrailerDay(day.date));
           row.append(remove);
           list.append(row);
@@ -453,21 +462,14 @@
     const form = event.currentTarget;
     const data = new FormData(form);
     const day = data.get("date");
-    const trailerChoice = data.get("trailer");
-    if (trailerChoice !== "true" && trailerChoice !== "false") {
-      setAppMessage("Kies expliciet Ja of Nee voor deze dag.", "error");
-      el("trailer-choice").focus();
-      return;
-    }
-    const trailer = trailerChoice === "true";
     setFormBusy(form, true);
     try {
       await request("/api/v1/trailer-days", {
         method: "PUT",
-        body: JSON.stringify({ date: day, trailer }),
+        body: JSON.stringify({ date: day, trailer: true }),
       });
       form.reset();
-      await refreshAfterSetting(`Aanhangerstatus voor ${dateLabel(day)} bevestigd als ${trailer ? "Ja" : "Nee"}.`);
+      await refreshAfterSetting(`Aanhangerdag ${dateLabel(day)} toegevoegd.`);
     } catch (error) {
       setAppMessage(humanApiError(error, "Aanhangerstatus opslaan"), "error");
     } finally {
@@ -476,10 +478,10 @@
   }
 
   async function removeTrailerDay(day) {
-    if (!window.confirm(`De bevestigde status voor ${dateLabel(day)} wissen? Daarna is het gebruik van een aanhanger op die dag Onbekend.`)) return;
+    if (!window.confirm(`Aanhangerdag ${dateLabel(day)} verwijderen? Daarna geldt deze dag als Nee.`)) return;
     try {
       await request(`/api/v1/trailer-days/${encodeURIComponent(day)}`, { method: "DELETE" });
-      await refreshAfterSetting(`Status voor ${dateLabel(day)} gewist. Aanhangergebruik is nu Onbekend.`);
+      await refreshAfterSetting(`Aanhangerdag ${dateLabel(day)} verwijderd. Deze dag geldt nu als Nee.`);
     } catch (error) {
       setAppMessage(humanApiError(error, "Aanhanger-dag verwijderen"), "error");
     }

@@ -565,7 +565,10 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
                 current += timedelta(days=1)
         missing_trailer_days = [d.isoformat() for d in interval_days if d.isoformat() not in trailer_days]
         trailer_confirmed = last_day is not None and not missing_trailer_days and day >= last_day
-        trailer_used = any(trailer_days[d.isoformat()] for d in interval_days) if trailer_confirmed else None
+        # Trailer days are affirmative-only: an unrecorded day defaults to no trailer.
+        # Keep the legacy completeness fields in the preview for API compatibility, but
+        # evaluate trailer use over the whole known interval regardless of missing rows.
+        trailer_used = any(trailer_days.get(d.isoformat(), False) for d in interval_days)
         group["trailer_period"] = {
             "start_exclusive": last_day.isoformat() if last_day else None,
             "end_inclusive": day.isoformat(),
@@ -592,8 +595,6 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
             reasons.append("same odometer spans multiple dates; date/tire/trailer attribution is uncertain")
         if not tire:
             reasons.append("no tire type configured for this effective date")
-        if not trailer_confirmed:
-            reasons.append("trailer use is not explicitly confirmed for every day since the previous Spritmonitor entry")
         if latest and ((day == latest[1]) or (latest[2] is not None and group["odometer_km"] == int(latest[2].quantize(Decimal("1"), rounding=ROUND_HALF_UP)))):
             reasons.append("existing latest-entry boundary is uncertain")
         elif latest and (day < latest[1] or (latest[2] is not None and Decimal(group["odometer_km"]) <= latest[2])):
