@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import hmac
+from datetime import date
+from typing import Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, StrictBool
+
+from sync_service import Settings, StateStore, SyncError, Synchronizer, UnsafeWrite
+
+
+settings = Settings.from_env()
+store = StateStore(settings.database_path)
+sync = Synchronizer(settings, store)
+app = FastAPI(title="TeslaMate-Spritmonitor Sync API", version="1.0.0")
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
+
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    return FileResponse("static/index.html")
+
+
+class TireInput(BaseModel):
+    effective_date: date
+    tire_type: Literal["summertires", "wintertires", "allyeartires"]
+
+
+class TrailerDayInput(BaseModel):
+    date: date
+    trailer: StrictBool
+
+
+class WriteInput(BaseModel):
+    candidate_id: str = Field(min_length=24, max_length=24, pattern="^[a-f0-9]+$")
+    confirm: bool = False
+
+
+def require_admin(authorization: str | None = Header(default=None)) -> None:
+    if not settings.sync_api_token:
+        raise HTTPException(status_code=403, detail="Administrative/write API is disabled: SYNC_API_TOKEN is not configured")
+    supplied = authorization.removeprefix("Bearer ") if authorization else ""
+    if not hmac.compare_digest(supplied, settings.sync_api_token):
+        raise HTTPException(status_code=401, detail="Invalid bearer token")
+
+
+@app.get("/healthz")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/v1/preview")
+def preview() -> dict:
+    try:
+        return sync.preview()
+    except SyncError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Upstream request failed: {type(exc).__name__}") from exc
+
+
+@app.get("/api/v1/tyres")
+def get_tires() -> dict:
+    return {"items": store.tires()}
+
+
+@app.put("/api/v1/tyres", dependencies=[Depends(require_admin)])
+def set_tire(payload: TireInput) -> dict:
+    store.set_tire(payload.effective_date, payload.tire_type)
+    return {"effective_date": payload.effective_date.isoformat(), "tire_type": payload.tire_type}
+
+
+@app.get("/api/v1/trailer-days")
+def get_trailer_days() -> dict:
+    return {"items": store.trailer_days()}
+
+
+@app.put("/api/v1/trailer-days", dependencies=[Depends(require_admin)])
+def add_trailer_day(payload: TrailerDayInput) -> dict:
+    store.set_trailer_day(payload.date, payload.trailer)
+    return {"date": payload.date.isoformat(), "trailer": payload.trailer, "confirmed": True}
+
+
+@app.delete("/api/v1/trailer-days/{day}", dependencies=[Depends(require_admin)])
+def remove_trailer_day(day: date) -> dict:
+    store.clear_trailer_day(day)
+    return {"date": day.isoformat(), "trailer": None, "confirmed": False}
+
+
+@app.post("/api/v1/write", dependencies=[Depends(require_admin)])
+def write(payload: WriteInput) -> dict:
+    try:
+        return sync.write(payload.candidate_id, payload.confirm)
+    except UnsafeWrite as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except SyncError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Write failed or outcome uncertain: {type(exc).__name__}") from exc

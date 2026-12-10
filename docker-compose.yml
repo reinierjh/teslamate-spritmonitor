@@ -1,0 +1,24 @@
+services:
+  teslamate-spritmonitor-sync:
+    build: .
+    container_name: teslamate-spritmonitor-sync
+    restart: unless-stopped
+    environment:
+      TESLAMATE_API_URL: ${TESLAMATE_API_URL:?set TESLAMATE_API_URL}
+      TESLAMATE_CAR_ID: ${TESLAMATE_CAR_ID:?set TESLAMATE_CAR_ID}
+      SPRITMONITOR_API_URL: ${SPRITMONITOR_API_URL:-https://api.spritmonitor.de/v1}
+      SPRITMONITOR_VEHICLE_ID: ${SPRITMONITOR_VEHICLE_ID:?set SPRITMONITOR_VEHICLE_ID}
+      SPRITMONITOR_TANK_ID: ${SPRITMONITOR_TANK_ID:-}
+      SPRITMONITOR_FUELSORT_ID: ${SPRITMONITOR_FUELSORT_ID:-}
+      SPRITMONITOR_BEARER_TOKEN: ${SPRITMONITOR_BEARER_TOKEN:?set SPRITMONITOR_BEARER_TOKEN}
+      SPRITMONITOR_APPLICATION_ID: ${SPRITMONITOR_APPLICATION_ID:?set SPRITMONITOR_APPLICATION_ID}
+      SYNC_API_TOKEN: ${SYNC_API_TOKEN:?set SYNC_API_TOKEN}
+      LOCAL_TIMEZONE: ${LOCAL_TIMEZONE:-UTC}
+      DATABASE_PATH: ${DATABASE_PATH:-/data/sync.sqlite3}
+    ports:
+      - "127.0.0.1:${SYNC_PORT:-8079}:8000"
+    volumes:
+      - sync-data:/data
+
+volumes:
+  sync-data:

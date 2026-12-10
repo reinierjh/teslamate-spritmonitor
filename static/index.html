@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="nl">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3f3ed">
+    <meta name="description" content="Beheer en controleer TeslaMate-laadsessies voordat je ze naar Spritmonitor schrijft.">
+    <title>TeslaMate × Spritmonitor — Beheer</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Ga naar de inhoud</a>
+    <header class="topbar">
+      <a class="brand" href="#top" aria-label="TeslaMate en Spritmonitor beheer, naar boven">
+        <span class="brand__mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" fill="none"><path d="M7 11.5 20 5l13 6.5v17L20 35 7 28.5v-17Z" stroke="currentColor" stroke-width="1.5"/><path d="m13 25 7-13 7 13M15.5 20.5h9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="brand__text"><strong>Rit / laden</strong><small>TESLAMATE × SPRITMONITOR</small></span>
+      </a>
+      <nav class="topnav" aria-label="Hoofdnavigatie">
+        <a href="#preview">Laadbeurten</a>
+        <a href="#beheer">Beheer</a>
+      </nav>
+      <span class="topbar__read-only"><i aria-hidden="true"></i> Preview schrijft niets</span>
+    </header>
+
+    <main id="main">
+      <section class="hero" id="top" aria-labelledby="hero-title">
+        <div class="hero__texture" aria-hidden="true"></div>
+        <div class="hero__copy">
+          <p class="eyebrow eyebrow--light"><span class="eyebrow__line"></span> Rustig controleren, bewust synchroniseren</p>
+          <h1 id="hero-title">Eerst overzicht.<br><em>Dan pas schrijven.</em></h1>
+          <p class="hero__intro">Bekijk gevonden laadbeurten, stel banden en aanhangerdagen in en bepaal zelf welke kandidaat naar Spritmonitor mag.</p>
+          <a class="hero__link" href="#preview">Bekijk de preview <span aria-hidden="true">↘</span></a>
+        </div>
+        <div class="hero__aside" aria-label="Zo werkt deze beheerpagina">
+          <div class="orbit orbit--one" aria-hidden="true"></div>
+          <div class="orbit orbit--two" aria-hidden="true"></div>
+          <div class="hero-note">
+            <span class="hero-note__number">01 <span>— 03</span></span>
+            <span class="hero-note__rule"></span>
+            <strong>Geen automatische<br>schrijfacties.</strong>
+            <span class="hero-note__caption">Elke toevoeging vraagt jouw bevestiging.</span>
+          </div>
+          <span class="hero__stamp" aria-hidden="true">●&nbsp; READ BEFORE WRITE</span>
+        </div>
+        <span class="hero__index" aria-hidden="true">01 / OVERZICHT</span>
+      </section>
+
+      <div class="page-wrap">
+        <div class="page-intro">
+          <div>
+            <p class="eyebrow"><span class="eyebrow__line"></span> Beheerpaneel</p>
+            <h2>Jouw laadlogboek,<br class="mobile-break"> met zorg bijgewerkt.</h2>
+          </div>
+          <p class="page-intro__note">De preview is alleen-lezen. Er wordt pas iets naar Spritmonitor gestuurd nadat je een geschikte kandidaat afzonderlijk hebt bevestigd.</p>
+        </div>
+
+        <div id="app-message" class="app-message" role="status" aria-live="polite" hidden></div>
+
+        <div class="dashboard-grid">
+          <section class="panel preview-panel" id="preview" aria-labelledby="preview-title">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow"><span class="eyebrow__line"></span> TeslaMate → Spritmonitor</p>
+                <h2 id="preview-title">Laadbeurten</h2>
+              </div>
+              <button class="button button--quiet" id="refresh-preview" type="button">
+                <svg class="button__icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16.3 8A6.5 6.5 0 0 0 4.7 6.3L3 8m0 0V4.5M3 8h3.5m-2.8 4A6.5 6.5 0 0 0 15.3 13L17 11m0 0v3.5M17 11h-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>Preview vernieuwen</span>
+              </button>
+            </div>
+            <div class="preview-meta">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="preview-status" role="status" aria-live="polite">Preview ophalen…</span>
+              <span class="preview-meta__mode">ALLEEN-LEZEN</span>
+            </div>
+            <div id="preview-alerts" class="preview-alerts" aria-live="polite"></div>
+            <div id="summary" class="summary-grid" aria-label="Samenvatting" hidden></div>
+            <div id="candidate-list" class="candidate-list" aria-live="polite">
+              <div class="loading-state"><span class="spinner" aria-hidden="true"></span><span>Laadbeurten ophalen…</span></div>
+            </div>
+          </section>
+
+          <aside class="side-column" aria-label="Toegang en beheer">
+            <section class="access-card" aria-labelledby="access-title">
+              <div class="access-card__topline"><span class="access-lock" aria-hidden="true">⌑</span><span>LOKALE TOEGANG</span></div>
+              <h2 id="access-title">Schrijven blijft<br>in jouw handen.</h2>
+              <p>Vul je API-token alleen in als je instellingen wilt wijzigen of een kandidaat wilt schrijven. Het token blijft in dit tabblad en wordt niet bewaard.</p>
+              <label class="field-label" for="api-token">SYNC_API_TOKEN</label>
+              <div class="token-field">
+                <input id="api-token" type="password" name="api-token" placeholder="Plak lokaal je token" autocomplete="off" spellcheck="false" aria-describedby="token-note">
+                <button id="toggle-token" class="token-toggle" type="button" aria-label="Token zichtbaar maken" aria-pressed="false">Toon</button>
+              </div>
+              <p class="token-note" id="token-note"><span class="token-note__dot" aria-hidden="true"></span><span id="token-status">Token niet ingevuld</span></p>
+              <div class="access-card__foot"><span aria-hidden="true">↳</span> Wordt alleen meegestuurd bij een wijziging of schrijfopdracht.</div>
+            </section>
+
+            <section class="panel settings-panel" id="beheer" aria-labelledby="beheer-title">
+              <div class="settings-heading">
+                <p class="eyebrow"><span class="eyebrow__line"></span> Voertuiggegevens</p>
+                <h2 id="beheer-title">Beheer</h2>
+                <p class="settings-heading__copy">Deze gegevens helpen laadbeurten de juiste kenmerken te geven.</p>
+                <p class="settings-auth-hint"><span aria-hidden="true">⌑</span> Vul je lokale token in om instellingen op te slaan.</p>
+              </div>
+
+              <section class="setting-block" aria-labelledby="tyres-title">
+                <div class="setting-title-row">
+                  <span class="setting-icon setting-icon--tyre" aria-hidden="true">◉</span>
+                  <div><h3 id="tyres-title">Bandtype</h3><p>Geldig vanaf een datum</p></div>
+                </div>
+                <form id="tyres-form" class="setting-form">
+                  <label class="field-label" for="tyre-date">Ingangsdatum</label>
+                  <input id="tyre-date" name="effective_date" type="date" required>
+                  <label class="field-label" for="tyre-type">Bandtype</label>
+                  <select id="tyre-type" name="tire_type" required>
+                    <option value="summertires">Zomerbanden</option>
+                    <option value="wintertires">Winterbanden</option>
+                    <option value="allyeartires">All-seasonbanden</option>
+                  </select>
+                  <button class="button button--dark button--full" type="submit">Bandtype opslaan <span aria-hidden="true">↗</span></button>
+                </form>
+                <div class="history-heading"><span>INGESTELDE BANDTYPES</span><span id="tyre-count">—</span></div>
+                <div id="tyre-history" class="history-list"><p class="list-placeholder">Laden…</p></div>
+                <p class="setting-footnote">Een datum vervangt een bestaande instelling voor diezelfde datum.</p>
+              </section>
+
+              <section class="setting-block setting-block--last" aria-labelledby="trailer-title">
+                <div class="setting-title-row">
+                  <span class="setting-icon setting-icon--trailer" aria-hidden="true">↗</span>
+                  <div><h3 id="trailer-title">Aanhanger per dag</h3><p>Leg voor elke dag Ja of Nee vast</p></div>
+                </div>
+                <form id="trailer-form" class="setting-form setting-form--inline">
+                  <label class="field-label" for="trailer-date">Datum</label>
+                  <input id="trailer-date" name="date" type="date" required>
+                  <label class="field-label" for="trailer-choice">Was er die dag een aanhanger?</label>
+                  <select id="trailer-choice" name="trailer" required>
+                    <option value="" selected disabled>Kies Ja of Nee…</option>
+                    <option value="true">Ja — er was een aanhanger</option>
+                    <option value="false">Nee — geen aanhanger</option>
+                  </select>
+                  <button class="button button--dark button--full" type="submit">Dagstatus opslaan <span aria-hidden="true">↗</span></button>
+                </form>
+                <div class="history-heading"><span>BEVESTIGDE DAGEN</span><span id="trailer-count">—</span></div>
+                <div id="trailer-days" class="trailer-list"><p class="list-placeholder">Laden…</p></div>
+                <p class="setting-footnote">Ja én Nee zijn bevestigde antwoorden. Wissen maakt de status weer onbekend — dat is niet hetzelfde als Nee.</p>
+              </section>
+            </section>
+          </aside>
+        </div>
+
+        <footer class="page-footer">
+          <span class="footer-mark" aria-hidden="true">R/</span>
+          <p>Een controlelaag voor je rittenregistratie.<br><span>Geen laadbeurt wordt zonder jouw toestemming toegevoegd.</span></p>
+          <a href="#top">Terug naar boven <span aria-hidden="true">↑</span></a>
+        </footer>
+      </div>
+    </main>
+
+    <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="dialog-title">
+      <form id="confirm-form" method="dialog">
+        <button class="dialog-close" id="dialog-close" type="button" aria-label="Sluiten">×</button>
+        <p class="eyebrow"><span class="eyebrow__line"></span> Laatste controle</p>
+        <h2 id="dialog-title">Deze laadbeurt<br>toevoegen?</h2>
+        <p class="dialog-copy">Controleer de gegevens hieronder. Pas na jouw expliciete bevestiging wordt deze kandidaat naar Spritmonitor geschreven.</p>
+        <div id="dialog-summary" class="dialog-summary"></div>
+        <label class="dialog-check"><input id="dialog-confirm-check" type="checkbox"><span>Ik bevestig dat deze kandidaat aan Spritmonitor mag worden toegevoegd.</span></label>
+        <div class="dialog-actions">
+          <button class="button button--quiet" id="dialog-cancel" type="button">Annuleren</button>
+          <button class="button button--write" id="dialog-submit" type="submit" disabled>Bevestig en schrijf <span aria-hidden="true">↗</span></button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>
