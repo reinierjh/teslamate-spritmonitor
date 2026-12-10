@@ -96,7 +96,7 @@
     if (options.body !== undefined) headers.set("Content-Type", "application/json");
     if (method !== "GET") {
       if (!state.token) throw new Error("Vul eerst je lokale API-token in.");
-      headers.set("Authorization", `Bearer ${state.token}`);
+      headers.set("X-Sync-API-Token", state.token);
     }
 
     const response = await fetch(path, { ...options, method, headers, cache: "no-store" });

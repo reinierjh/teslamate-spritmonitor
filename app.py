@@ -49,12 +49,19 @@ class WriteInput(BaseModel):
     confirm: bool = False
 
 
-def require_admin(authorization: str | None = Header(default=None)) -> None:
+def require_admin(
+    authorization: str | None = Header(default=None),
+    api_token: str | None = Header(default=None, alias="X-Sync-API-Token"),
+) -> None:
     if not settings.sync_api_token:
         raise HTTPException(status_code=403, detail="Administrative/write API is disabled: SYNC_API_TOKEN is not configured")
-    supplied = authorization.removeprefix("Bearer ") if authorization else ""
-    if not hmac.compare_digest(supplied, settings.sync_api_token):
-        raise HTTPException(status_code=401, detail="Invalid bearer token")
+    supplied_tokens = (
+        api_token or "",
+        authorization.removeprefix("Bearer ") if authorization else "",
+    )
+    expected = settings.sync_api_token.encode("utf-8")
+    if not any(hmac.compare_digest(token.encode("utf-8"), expected) for token in supplied_tokens):
+        raise HTTPException(status_code=401, detail="Invalid API token")
 
 
 @app.get("/healthz")
