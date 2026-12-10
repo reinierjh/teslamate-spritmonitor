@@ -11,7 +11,7 @@ Experimentele, zelfstandige Docker-dienst voor het vergelijken van TeslaMateApi-
 - Kosten worden niet overgenomen. Energie is `charge_energy_added` (accu), niet noodzakelijk de energie gemeten door de laadpaal. Meerdere dagen of andere twijfelgevallen kunnen handmatige afhandeling vereisen.
 - Een onzekere schrijfpoging wordt vergrendeld tegen opnieuw proberen. Controleer Spritmonitor zelf; een foutmelding betekent niet altijd dat er niets is opgeslagen.
 - De lokale SQLite-database bevat gebruiksgegevens en een schrijflogboek. Maak hiervan een veilige back-up; verwijderen kan duplicaatbeveiliging aantasten. Verplaats of publiceer geen `.env` of database.
-- De webinterface en leesroutes hebben geen eigen toegangsbeveiliging. Compose bindt daarom uitsluitend aan localhost. Gebruik een SSH-tunnel of een goed beveiligde HTTPS-reverse-proxy met authenticatie; stel de dienst niet direct bloot aan het netwerk of internet. Ook het lokale beheertoken beschermt alleen wijzigingen, niet de leesroutes.
+- De webinterface en leesroutes hebben geen eigen toegangsbeveiliging. Compose bindt daarom uitsluitend aan localhost en valideert de Host-header. Gebruik een SSH-tunnel of een goed beveiligde HTTPS-reverse-proxy met authenticatie; stel de dienst niet direct bloot aan het netwerk of internet. Ook het lokale beheertoken beschermt alleen wijzigingen, niet de leesroutes. Stel bij een proxy `SYNC_ALLOWED_HOSTS` expliciet in op de gebruikte hostnaam.
 - TeslaMateApi is een externe integratie; wijzigingen in de API kunnen de koppeling breken. Controleer resultaten na updates.
 
 ## Installatie

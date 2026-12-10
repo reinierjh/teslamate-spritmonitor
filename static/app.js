@@ -86,7 +86,7 @@
     const text = String(error?.message || "");
     if (text.includes("HTTP 401")) return "Je token is niet geaccepteerd. Controleer het token en probeer opnieuw.";
     if (text.includes("HTTP 403")) return "Wijzigen staat op de server uit. Controleer of SYNC_API_TOKEN is ingesteld.";
-    if (text.includes("HTTP 409")) return "Deze kandidaat kan niet meer worden geschreven. Vernieuw de preview en controleer de reden.";
+    if (text.includes("HTTP 409")) return "De bevestigde gegevens zijn verouderd of niet meer schrijfbaar. Vernieuw de preview en controleer de actuele gegevens voordat je opnieuw bevestigt.";
     return `${operation} is niet gelukt. ${text || "Controleer de verbinding en probeer opnieuw."}`;
   }
 
@@ -521,7 +521,7 @@
     try {
       const result = await request("/api/v1/write", {
         method: "POST",
-        body: JSON.stringify({ candidate_id: candidate.candidate_id, confirm: true }),
+        body: JSON.stringify({ candidate_id: candidate.candidate_id, fingerprint: candidate.write_fingerprint, confirm: true }),
       });
       confirmDialog.close();
       const succeeded = result?.status === "succeeded";

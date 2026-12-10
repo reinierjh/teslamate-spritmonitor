@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import os
 from datetime import date
 from typing import Literal
 
@@ -9,13 +10,21 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
 
-from sync_service import Settings, StateStore, SyncError, Synchronizer, UnsafeWrite
+from sync_service import (Settings, StateStore, StrictAllowedHostMiddleware, SyncError,
+                          Synchronizer, UnsafeWrite)
 
 
 settings = Settings.from_env()
 store = StateStore(settings.database_path)
 sync = Synchronizer(settings, store)
 app = FastAPI(title="TeslaMate-Spritmonitor Sync API", version="1.0.0")
+default_allowed_hosts = ("localhost", "127.0.0.1", "[::1]")
+configured_hosts = os.getenv("SYNC_ALLOWED_HOSTS")
+allowed_hosts = (tuple(host.strip() for host in configured_hosts.split(",") if host.strip())
+                 if configured_hosts and configured_hosts.strip() else default_allowed_hosts)
+if not allowed_hosts:
+    raise ValueError("SYNC_ALLOWED_HOSTS must contain at least one hostname")
+app.add_middleware(StrictAllowedHostMiddleware, allowed_hosts=allowed_hosts)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
@@ -36,6 +45,7 @@ class TrailerDayInput(BaseModel):
 
 class WriteInput(BaseModel):
     candidate_id: str = Field(min_length=24, max_length=24, pattern="^[a-f0-9]+$")
+    fingerprint: str = Field(min_length=64, max_length=64, pattern="^[a-f0-9]{64}$")
     confirm: bool = False
 
 
@@ -93,7 +103,7 @@ def remove_trailer_day(day: date) -> dict:
 @app.post("/api/v1/write", dependencies=[Depends(require_admin)])
 def write(payload: WriteInput) -> dict:
     try:
-        return sync.write(payload.candidate_id, payload.confirm)
+        return sync.write(payload.candidate_id, payload.fingerprint, payload.confirm)
     except UnsafeWrite as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SyncError as exc:

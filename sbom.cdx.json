@@ -10,6 +10,30 @@
           "hashes": [
             {
               "alg": "SHA-256",
+              "content": "0a30ef8f5322a4173720ae6712dc9a5e58f5a19868f3f167b4b5778db066c2b5"
+            },
+            {
+              "alg": "SHA-256",
+              "content": "6bc31bbbec6dfaaedc1676dbc11dbda96fe22a2b5c400e9ebad113fec44a9dc6"
+            }
+          ],
+          "type": "distribution",
+          "url": "https://pypi.org/simple/annotated-doc/"
+        }
+      ],
+      "name": "annotated-doc",
+      "purl": "pkg:pypi/annotated-doc@0.0.7",
+      "type": "library",
+      "version": "0.0.7"
+    },
+    {
+      "bom-ref": "requirements-L11",
+      "externalReferences": [
+        {
+          "comment": "implicit dist url",
+          "hashes": [
+            {
+              "alg": "SHA-256",
               "content": "13b2beaad985e05e2d6407ee4c4f35590b11f8d693a258a561055cac8f64cab7"
             },
             {
@@ -27,7 +51,7 @@
       "version": "0.8.0"
     },
     {
-      "bom-ref": "requirements-L11",
+      "bom-ref": "requirements-L15",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -51,7 +75,7 @@
       "version": "4.16.0"
     },
     {
-      "bom-ref": "requirements-L17",
+      "bom-ref": "requirements-L22",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -75,7 +99,7 @@
       "version": "2026.11.20"
     },
     {
-      "bom-ref": "requirements-L21",
+      "bom-ref": "requirements-L26",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -779,7 +803,7 @@
       "version": "3.5.3"
     },
     {
-      "bom-ref": "requirements-L195",
+      "bom-ref": "requirements-L200",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -803,18 +827,18 @@
       "version": "8.5.1"
     },
     {
-      "bom-ref": "requirements-L199",
+      "bom-ref": "requirements-L204",
       "externalReferences": [
         {
           "comment": "implicit dist url",
           "hashes": [
             {
               "alg": "SHA-256",
-              "content": "1e2c2a2646905f9e83d32f04a3f86aff4a286669c6c950ca95b5fd68c2602681"
+              "content": "187beb3fa5a749e0644fe90fd4b4cd9f0569e67dc04901b04da9a941a19c2db7"
             },
             {
               "alg": "SHA-256",
-              "content": "e94613d6c05e27be7ffebdd6ea5f388112e5e430c8f7d6494a9d1d88d43e814d"
+              "content": "1fe7c83e328de6931066ac4c46eb442a5591ea4aa7232373d61cc61e606b0011"
             }
           ],
           "type": "distribution",
@@ -822,12 +846,12 @@
         }
       ],
       "name": "fastapi",
-      "purl": "pkg:pypi/fastapi@0.115.12",
+      "purl": "pkg:pypi/fastapi@0.166.0",
       "type": "library",
-      "version": "0.115.12"
+      "version": "0.166.0"
     },
     {
-      "bom-ref": "requirements-L203",
+      "bom-ref": "requirements-L208",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -851,7 +875,7 @@
       "version": "0.16.0"
     },
     {
-      "bom-ref": "requirements-L207",
+      "bom-ref": "requirements-L212",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -1339,7 +1363,7 @@
       "version": "0.9.0"
     },
     {
-      "bom-ref": "requirements-L327",
+      "bom-ref": "requirements-L332",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -1363,7 +1387,31 @@
       "version": "3.21"
     },
     {
-      "bom-ref": "requirements-L333",
+      "bom-ref": "requirements-L338",
+      "externalReferences": [
+        {
+          "comment": "implicit dist url",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "070965952c8c5c5fe4784b19c1a413aaa9d4f9e0651bc3cbac4aa8a74888acd9"
+            },
+            {
+              "alg": "SHA-256",
+              "content": "d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5"
+            }
+          ],
+          "type": "distribution",
+          "url": "https://pypi.org/simple/opentelemetry-api/"
+        }
+      ],
+      "name": "opentelemetry-api",
+      "purl": "pkg:pypi/opentelemetry-api@1.46.1",
+      "type": "library",
+      "version": "1.46.1"
+    },
+    {
+      "bom-ref": "requirements-L342",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -1387,7 +1435,7 @@
       "version": "2.14.4"
     },
     {
-      "bom-ref": "requirements-L337",
+      "bom-ref": "requirements-L346",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -1963,7 +2011,7 @@
       "version": "2.50.5"
     },
     {
-      "bom-ref": "requirements-L479",
+      "bom-ref": "requirements-L488",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -1987,7 +2035,7 @@
       "version": "1.2.4"
     },
     {
-      "bom-ref": "requirements-L483",
+      "bom-ref": "requirements-L492",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -2303,18 +2351,18 @@
       "version": "6.0.4"
     },
     {
-      "bom-ref": "requirements-L560",
+      "bom-ref": "requirements-L569",
       "externalReferences": [
         {
           "comment": "implicit dist url",
           "hashes": [
             {
               "alg": "SHA-256",
-              "content": "55365417734eb18255590a9ff9eb97e9e1da868d4ccd6402399eaf68af20a760"
+              "content": "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0"
             },
             {
               "alg": "SHA-256",
-              "content": "70761cfe03c773ceb22aa2f671b4757976145175cdfca038c02654d061d6dcc6"
+              "content": "f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed"
             }
           ],
           "type": "distribution",
@@ -2322,23 +2370,23 @@
         }
       ],
       "name": "requests",
-      "purl": "pkg:pypi/requests@2.32.3",
+      "purl": "pkg:pypi/requests@2.34.2",
       "type": "library",
-      "version": "2.32.3"
+      "version": "2.34.2"
     },
     {
-      "bom-ref": "requirements-L564",
+      "bom-ref": "requirements-L573",
       "externalReferences": [
         {
           "comment": "implicit dist url",
           "hashes": [
             {
               "alg": "SHA-256",
-              "content": "595633ce89f8ffa71a015caed34a5b2dc1c0cdb3f0f1fbd1e69339cf2abeec35"
+              "content": "478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4"
             },
             {
               "alg": "SHA-256",
-              "content": "7f7361f34eed179294600af672f565727419830b54b7b084efe44bb82d2fccd5"
+              "content": "b8399098d4c1e3522734f7235dc79b1fc967f96cf139c81e0fa30479e0685f9b"
             }
           ],
           "type": "distribution",
@@ -2346,12 +2394,12 @@
         }
       ],
       "name": "starlette",
-      "purl": "pkg:pypi/starlette@0.46.2",
+      "purl": "pkg:pypi/starlette@1.10.0",
       "type": "library",
-      "version": "0.46.2"
+      "version": "1.10.0"
     },
     {
-      "bom-ref": "requirements-L568",
+      "bom-ref": "requirements-L577",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -2375,7 +2423,7 @@
       "version": "4.16.0"
     },
     {
-      "bom-ref": "requirements-L577",
+      "bom-ref": "requirements-L588",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -2399,7 +2447,7 @@
       "version": "0.4.5"
     },
     {
-      "bom-ref": "requirements-L581",
+      "bom-ref": "requirements-L594",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -2423,18 +2471,18 @@
       "version": "2.8.0"
     },
     {
-      "bom-ref": "requirements-L585",
+      "bom-ref": "requirements-L598",
       "externalReferences": [
         {
           "comment": "implicit dist url",
           "hashes": [
             {
               "alg": "SHA-256",
-              "content": "0e929828f6186353a80b58ea719861d2629d766293b6d19baf086ba31d4f3328"
+              "content": "060a22a20146effda0dc29a84b500504a5645f357b796f2e53c075b39c3ca440"
             },
             {
               "alg": "SHA-256",
-              "content": "deb49af569084536d269fe0a6d67e3754f104cf03aba7c11c40f01aadf33c403"
+              "content": "978b4f27e7959078085df9213cc290aa1e3eb03de47dbee9dc3522dbd861827d"
             }
           ],
           "type": "distribution",
@@ -2448,12 +2496,12 @@
           "value": "standard"
         }
       ],
-      "purl": "pkg:pypi/uvicorn@0.34.2",
+      "purl": "pkg:pypi/uvicorn@0.56.0",
       "type": "library",
-      "version": "0.34.2"
+      "version": "0.56.0"
     },
     {
-      "bom-ref": "requirements-L589",
+      "bom-ref": "requirements-L602",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -2689,7 +2737,7 @@
       "version": "0.24.0"
     },
     {
-      "bom-ref": "requirements-L646",
+      "bom-ref": "requirements-L659",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -2837,7 +2885,7 @@
       "version": "1.3.0"
     },
     {
-      "bom-ref": "requirements-L681",
+      "bom-ref": "requirements-L694",
       "externalReferences": [
         {
           "comment": "implicit dist url",
@@ -3474,64 +3522,70 @@
       "ref": "requirements-L11"
     },
     {
-      "ref": "requirements-L17"
+      "ref": "requirements-L15"
     },
     {
-      "ref": "requirements-L195"
+      "ref": "requirements-L200"
     },
     {
-      "ref": "requirements-L199"
+      "ref": "requirements-L204"
     },
     {
-      "ref": "requirements-L203"
+      "ref": "requirements-L208"
     },
     {
-      "ref": "requirements-L207"
+      "ref": "requirements-L212"
     },
     {
-      "ref": "requirements-L21"
+      "ref": "requirements-L22"
     },
     {
-      "ref": "requirements-L327"
+      "ref": "requirements-L26"
     },
     {
-      "ref": "requirements-L333"
+      "ref": "requirements-L332"
     },
     {
-      "ref": "requirements-L337"
+      "ref": "requirements-L338"
     },
     {
-      "ref": "requirements-L479"
+      "ref": "requirements-L342"
     },
     {
-      "ref": "requirements-L483"
+      "ref": "requirements-L346"
     },
     {
-      "ref": "requirements-L560"
+      "ref": "requirements-L488"
     },
     {
-      "ref": "requirements-L564"
+      "ref": "requirements-L492"
     },
     {
-      "ref": "requirements-L568"
+      "ref": "requirements-L569"
+    },
+    {
+      "ref": "requirements-L573"
     },
     {
       "ref": "requirements-L577"
     },
     {
-      "ref": "requirements-L581"
+      "ref": "requirements-L588"
     },
     {
-      "ref": "requirements-L585"
+      "ref": "requirements-L594"
     },
     {
-      "ref": "requirements-L589"
+      "ref": "requirements-L598"
     },
     {
-      "ref": "requirements-L646"
+      "ref": "requirements-L602"
     },
     {
-      "ref": "requirements-L681"
+      "ref": "requirements-L659"
+    },
+    {
+      "ref": "requirements-L694"
     },
     {
       "ref": "requirements-L7"
@@ -3553,7 +3607,7 @@
       },
       {
         "name": "scope:runtime-lock-sha256",
-        "value": "ec32ba1cb134942dd1b1ad1b45153b3d5c8a9ad05a268751d2b11ef95500a07d"
+        "value": "986f4077f91001ee32d060d6102e8ad0d378177bf7d010e51039918d92818a0e"
       },
       {
         "name": "scope:runtime-python-dependencies",

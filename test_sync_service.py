@@ -3,9 +3,11 @@ import sqlite3
 import secrets
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from sync_service import (Settings, StateStore, SpritmonitorApi, SyncError, Synchronizer,
-                          UnsafeWrite, build_preview, make_groups)
+from sync_service import (Settings, StateStore, SpritmonitorApi, SyncError, Synchronizer, TeslaMateApi,
+                          StrictAllowedHostMiddleware, UnsafeWrite, build_preview, make_groups)
 
 
 def settings(tmp_path):
@@ -90,15 +92,15 @@ def test_write_requires_explicit_confirmation_and_locks_uncertain_attempt(tmp_pa
     candidate = sync.preview()["items"][0]
     assert candidate["status"] == "eligible_for_explicit_write"
     with pytest.raises(UnsafeWrite):
-        sync.write(candidate["candidate_id"], False)
+        sync.write(candidate["candidate_id"], candidate["write_fingerprint"], False)
 
     sm.fail = True
     with pytest.raises(Exception, match="outcome is uncertain"):
-        sync.write(candidate["candidate_id"], True)
+        sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
     assert len(sm.writes) == 1
     assert store.write_status(candidate["candidate_id"])["status"] == "unknown"
     with pytest.raises(UnsafeWrite, match="already been attempted"):
-        sync.write(candidate["candidate_id"], True)
+        sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
     assert len(sm.writes) == 1
 
 
@@ -111,13 +113,38 @@ def test_preview_never_sends_price_and_add_uses_kwh_fields(tmp_path):
     sync = Synchronizer(cfg, store, FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)]), sm)
     item = sync.preview()["items"][0]
     assert item["price"] is None
-    result = sync.write(item["candidate_id"], True)
+    result = sync.write(item["candidate_id"], item["write_fingerprint"], True)
     assert result["status"] == "succeeded"
     sent = sm.writes[0]
     assert sent["quantityunitid"] == 5
     assert sent["quantity"] == 10.0
     assert sent["type"] == "notfull"
     assert "price" not in sent
+
+
+def test_next_candidate_becomes_writable_after_success_and_refreshed_history(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    store.set_trailer_day(date(2026, 5, 2), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+                        charge(2, "2026-05-02T09:00:00+02:00", 50100, 12)])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+
+    before = sync.preview()["items"]
+    first = before[0]
+    assert first["status"] == "eligible_for_explicit_write"
+    assert before[1]["status"] == "review_required"
+    sync.write(first["candidate_id"], first["write_fingerprint"], True)
+    sm._fuelings.append({"id": 12, "date": "01.05.2026", "odometer": 50000})
+
+    refreshed = sync.preview()["items"]
+    next_candidate = next(item for item in refreshed if item.get("odometer_km") == 50100)
+    assert next_candidate["status"] == "eligible_for_explicit_write"
+    assert next_candidate["trip_km"] == 100.0
+    assert next_candidate["trailer_period"]["start_exclusive"] == "2026-05-01"
 
 
 def test_trailer_confirmation_covers_every_day_since_previous_spritmonitor_entry(tmp_path):
@@ -149,7 +176,7 @@ def test_same_odometer_group_stays_visible_and_reports_growth_after_write(tmp_pa
     sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
     sync = Synchronizer(cfg, store, tm, sm)
     original = sync.preview()["items"][0]
-    sync.write(original["candidate_id"], True)
+    sync.write(original["candidate_id"], original["write_fingerprint"], True)
 
     tm.rows.append(charge(2, "2026-05-02T10:00:00+02:00", 50000, 4,
                          end="2026-05-02T11:00:00+02:00"))
@@ -161,25 +188,130 @@ def test_same_odometer_group_stays_visible_and_reports_growth_after_write(tmp_pa
     assert grown["status"] == "review_required"
 
 
+def test_only_first_safe_candidate_is_writable_and_intervals_use_real_latest_entry(tmp_path):
+    cfg, store = settings(tmp_path), StateStore(str(tmp_path / "sync.sqlite3"))
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    store.set_trailer_day(date(2026, 5, 2), True)
+    first = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    second = charge(2, "2026-05-02T09:00:00+02:00", 50100, 12)
+    previous = {"id": 8, "date": "30.04.2026", "odometer": 49900}
+    preview = build_preview([first, second], [previous], store, cfg)
+
+    assert [item["status"] for item in preview["items"]] == [
+        "eligible_for_explicit_write", "review_required"
+    ]
+    later = preview["items"][1]
+    assert later["trip_km"] == 200.0  # from the actual 49,900 km entry, not the proposed first group
+    assert later["trailer_period"]["start_exclusive"] == "2026-04-30"
+    assert later["trailer_period"]["days_checked"] == ["2026-05-01", "2026-05-02"]
+    assert "earlier TeslaMate candidate has not been written" in " ".join(later["reasons"])
+
+
+def test_historical_and_boundary_groups_do_not_block_first_new_candidate(tmp_path):
+    cfg, store = settings(tmp_path), StateStore(str(tmp_path / "sync.sqlite3"))
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 4), False)
+    charges = [charge(1, "2026-05-01T09:00:00+02:00", 50000, 8),
+               charge(2, "2026-05-02T09:00:00+02:00", 50100, 9),
+               charge(3, "2026-05-03T09:00:00+02:00", 50200, 10),
+               charge(4, "2026-05-04T09:00:00+02:00", 50300, 11)]
+    fuelings = [
+        {"id": 8, "date": "30.04.2026", "odometer": 49900},
+        {"id": 9, "date": "01.05.2026", "odometer": 50000},
+        {"id": 10, "date": "02.05.2026", "odometer": 50100},
+        {"id": 11, "date": "03.05.2026", "odometer": 50200},
+    ]
+
+    preview = build_preview(charges, fuelings, store, cfg)
+    new_candidate = next(item for item in preview["items"] if item.get("candidate_id")
+                         and item["odometer_km"] == 50300)
+    assert new_candidate["status"] == "eligible_for_explicit_write"
+    assert new_candidate["trip_km"] == 100.0
+    assert new_candidate["trailer_period"]["start_exclusive"] == "2026-05-03"
+
+
+def test_review_required_earlier_group_blocks_later_candidate(tmp_path):
+    cfg, store = settings(tmp_path), StateStore(str(tmp_path / "sync.sqlite3"))
+    # Tire history starts too late for the first candidate; the later one is otherwise complete.
+    store.set_tire(date(2026, 5, 2), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    store.set_trailer_day(date(2026, 5, 2), False)
+    charges = [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+               charge(2, "2026-05-02T09:00:00+02:00", 50100, 12)]
+    previous = {"id": 8, "date": "30.04.2026", "odometer": 49900}
+
+    preview = build_preview(charges, [previous], store, cfg)
+    assert "no tire type configured" in " ".join(preview["items"][0]["reasons"])
+    assert preview["items"][1]["status"] == "review_required"
+    assert "earlier TeslaMate candidate has not been written" in " ".join(preview["items"][1]["reasons"])
+
+
+def test_invalid_teslamate_group_blocks_all_candidate_writes(tmp_path):
+    cfg, store = settings(tmp_path), StateStore(str(tmp_path / "sync.sqlite3"))
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    charges = [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+               charge(2, "not-a-date", 50100, 10)]
+    previous = {"id": 8, "date": "30.04.2026", "odometer": 49900}
+
+    preview = build_preview(charges, [previous], store, cfg)
+    candidate = next(item for item in preview["items"] if item.get("candidate_id"))
+    assert candidate["status"] == "review_required"
+    assert "TeslaMate group is missing or invalid" in " ".join(candidate["reasons"])
+
+
+def test_write_rejects_changed_preview_content_without_network_write(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    confirmed = sync.preview()["items"][0]
+
+    # Stable odometer identity is retained, but the confirmed group contents changed.
+    tm.rows[0]["charge_energy_added"] = 11
+    changed = sync.preview()["items"][0]
+    assert changed["candidate_id"] == confirmed["candidate_id"]
+    assert changed["write_fingerprint"] != confirmed["write_fingerprint"]
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(confirmed["candidate_id"], confirmed["write_fingerprint"], True)
+    assert sm.writes == []
+    assert store.write_status(confirmed["candidate_id"]) is None
+
+
+def test_write_requires_client_supplied_preview_fingerprint(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    sync = Synchronizer(cfg, store, FakeTeslaMate([]), FakeSpritmonitor())
+    with pytest.raises(UnsafeWrite, match="fingerprint is required"):
+        sync.write("a" * 24, "", True)
+
+
 class FakeResponse:
-    def __init__(self, payload):
+    def __init__(self, payload, status_code=200):
         self.payload = payload
+        self.status_code = status_code
 
     def raise_for_status(self):
-        return None
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
 
     def json(self):
         return self.payload
 
 
 class RecordingSession:
-    def __init__(self, responder):
+    def __init__(self, responder, status_code=200):
         self.responder = responder
+        self.status_code = status_code
         self.calls = []
 
     def get(self, url, **kwargs):
         self.calls.append((url, kwargs))
-        return FakeResponse(self.responder(url, kwargs))
+        return FakeResponse(self.responder(url, kwargs), self.status_code)
 
 
 def test_spritmonitor_documented_response_paging_and_write_contract():
@@ -201,6 +333,7 @@ def test_spritmonitor_documented_response_paging_and_write_contract():
     ]
     assert session.calls[0][1]["headers"]["Authorization"] == "Bearer not-a-real-token"
     assert session.calls[0][1]["headers"]["APPLICATION-ID"] == "not-a-real-app-id"
+    assert all(call[1]["allow_redirects"] is False for call in session.calls)
 
     write_session = RecordingSession(lambda _url, _kwargs: {"errors": 0, "id": 99})
     write_api = SpritmonitorApi("https://api.spritmonitor.de/v1", 7, "not-a-real-token", "not-a-real-app-id", write_session)
@@ -210,6 +343,7 @@ def test_spritmonitor_documented_response_paging_and_write_contract():
         "attributes": "wintertires,trailer",
     })
     url, kwargs = write_session.calls[0]
+    assert kwargs["allow_redirects"] is False
     assert url.endswith("/vehicle/7/tank/2/fueling.json")
     assert kwargs["params"]["quantityunitid"] == 5
     assert kwargs["params"]["attributes"] == "wintertires,trailer"
@@ -225,6 +359,53 @@ def test_spritmonitor_documented_response_paging_and_write_contract():
             "trip": 100, "quantity": 12.5, "quantityunitid": 5, "fuelsortid": 19,
             "attributes": "wintertires",
         })
+
+
+def test_upstream_clients_disable_redirects_and_reject_all_3xx():
+    tm_redirect = RecordingSession(
+        lambda _url, _kwargs: {"data": {"charges": [], "units": {"unit_of_length": "km"}}},
+        status_code=302,
+    )
+    with pytest.raises(SyncError, match="HTTP 302 redirect"):
+        TeslaMateApi("http://teslamate", 1, tm_redirect).charges()
+    assert tm_redirect.calls[0][1]["allow_redirects"] is False
+
+    sm_read_redirect = RecordingSession(lambda _url, _kwargs: [], status_code=307)
+    with pytest.raises(SyncError, match="HTTP 307 redirect"):
+        SpritmonitorApi("https://spritmonitor", 7, "secret", "app", sm_read_redirect).fuelings()
+    assert sm_read_redirect.calls[0][1]["allow_redirects"] is False
+
+    sm_write_redirect = RecordingSession(lambda _url, _kwargs: {"errors": 0}, status_code=308)
+    client = SpritmonitorApi("https://spritmonitor", 7, "secret", "app", sm_write_redirect)
+    with pytest.raises(SyncError, match="HTTP 308 redirect"):
+        client.add_fueling({"tank_id": 2, "quantity": 10})
+    assert sm_write_redirect.calls[0][1]["allow_redirects"] is False
+
+
+def test_strict_host_allowlist_defaults_and_explicit_testserver_configuration():
+    default_hosts = ("localhost", "127.0.0.1", "[::1]")
+
+    def test_app(allowed_hosts):
+        application = FastAPI()
+        application.add_middleware(StrictAllowedHostMiddleware, allowed_hosts=allowed_hosts)
+
+        @application.get("/")
+        def index():
+            return {"status": "ok"}
+
+        return application
+
+    # Starlette TestClient's implicit Host is testserver, which is deliberately not
+    # allowed by the production default.
+    with TestClient(test_app(default_hosts)) as client:
+        assert client.get("/").status_code == 400
+        assert client.get("/", headers={"host": "localhost:8079"}).status_code == 200
+        assert client.get("/", headers={"host": "[::1]:8000"}).status_code == 200
+        assert client.get("/", headers={"host": "attacker.example"}).status_code == 400
+
+    # Tests may explicitly include TestClient's host; it is never part of the default.
+    with TestClient(test_app((*default_hosts, "testserver"))) as client:
+        assert client.get("/").status_code == 200
 
 
 def test_spritmonitor_pagination_fails_closed_on_duplicates_or_snapshot_change():

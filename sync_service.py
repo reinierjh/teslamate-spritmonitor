@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import sqlite3
@@ -11,11 +13,75 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
+from starlette.responses import PlainTextResponse
 
 MAX_FUELINGS_SCAN = 10_000
+
+
+def _normalize_host(host: str) -> str | None:
+    """Return a canonical hostname from an HTTP Host value, or None if malformed."""
+    if not isinstance(host, str) or not host or host != host.strip():
+        return None
+    try:
+        parsed = urlsplit(f"//{host}")
+        if (parsed.path or parsed.query or parsed.fragment or parsed.username is not None
+                or parsed.password is not None or parsed.netloc.endswith(":")):
+            return None
+        # Accessing port validates syntax and range. Ports do not alter host allowlisting.
+        _ = parsed.port
+        hostname = parsed.hostname
+    except ValueError:
+        return None
+    if not hostname:
+        return None
+    hostname = hostname.lower()
+    if hostname.endswith("."):
+        hostname = hostname[:-1]
+    try:
+        return ipaddress.ip_address(hostname).compressed
+    except ValueError:
+        labels = hostname.split(".")
+        if any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+               or not all(character.isalnum() or character == "-" for character in label)
+               for label in labels):
+            return None
+        return hostname
+
+
+class StrictAllowedHostMiddleware:
+    """Reject HTTP requests unless exactly one Host header matches explicit allowlist."""
+
+    def __init__(self, app: Any, allowed_hosts: list[str] | tuple[str, ...] | set[str]):
+        self.app = app
+        normalized_hosts = [_normalize_host(value) for value in allowed_hosts]
+        if not normalized_hosts or any(value is None for value in normalized_hosts):
+            raise ValueError("SYNC_ALLOWED_HOSTS must contain only valid hostnames")
+        self.allowed_hosts = frozenset(normalized_hosts)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            host_headers = [value for name, value in scope.get("headers", []) if name.lower() == b"host"]
+            try:
+                host = host_headers[0].decode("ascii") if len(host_headers) == 1 else ""
+            except UnicodeDecodeError:
+                host = ""
+            normalized = _normalize_host(host)
+            if normalized not in self.allowed_hosts:
+                response = PlainTextResponse("Invalid Host header", status_code=400)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+def _raise_for_status_without_redirects(response: requests.Response) -> None:
+    status = response.status_code
+    if 300 <= status < 400:
+        raise SyncError(f"Upstream returned HTTP {status} redirect; refusing to follow it")
+    response.raise_for_status()
 
 
 class SyncError(RuntimeError):
@@ -108,8 +174,9 @@ class TeslaMateApi:
         page, page_size = 1, 100
         while page <= 100:
             url = f"{self.base_url}/api/v1/cars/{self.car_id}/charges"
-            response = self.session.get(url, params={"page": page, "show": page_size}, timeout=(5, 30))
-            response.raise_for_status()
+            response = self.session.get(url, params={"page": page, "show": page_size},
+                                        timeout=(5, 30), allow_redirects=False)
+            _raise_for_status_without_redirects(response)
             payload = response.json()
             try:
                 charges = payload["data"]["charges"]
@@ -160,8 +227,8 @@ class SpritmonitorApi:
         while True:
             url = f"{self.base_url}/vehicle/{self.vehicle_id}/fuelings.json"
             response = self.session.get(url, params={"limit": limit, "offset": offset},
-                                        headers=self.headers, timeout=(5, 30))
-            response.raise_for_status()
+                                        headers=self.headers, timeout=(5, 30), allow_redirects=False)
+            _raise_for_status_without_redirects(response)
             payload = response.json()
             if not isinstance(payload, list):
                 raise SyncError("Spritmonitor fuelings response was not an array")
@@ -186,8 +253,8 @@ class SpritmonitorApi:
                 # Offset pagination has no snapshot token. Detect additions/removals at the head
                 # while walking pages instead of trusting an inconsistent list.
                 first_response = self.session.get(url, params={"limit": limit, "offset": 0},
-                                                  headers=self.headers, timeout=(5, 30))
-                first_response.raise_for_status()
+                                                  headers=self.headers, timeout=(5, 30), allow_redirects=False)
+                _raise_for_status_without_redirects(first_response)
                 first_payload = first_response.json()
                 if (not isinstance(first_payload, list) or len(first_payload) > limit
                         or any(not isinstance(item, dict) or item.get("id") is None for item in first_payload)
@@ -203,8 +270,9 @@ class SpritmonitorApi:
             raise UnsafeWrite("This service deliberately does not invent or transfer uncertain costs")
         url = f"{self.base_url}/vehicle/{self.vehicle_id}/tank/{values.pop('tank_id')}/fueling.json"
         # No retries: Spritmonitor's mutation endpoint is GET and has no idempotency key.
-        response = self.session.get(url, params=values, headers=self.headers, timeout=(5, 30))
-        response.raise_for_status()
+        response = self.session.get(url, params=values, headers=self.headers,
+                                    timeout=(5, 30), allow_redirects=False)
+        _raise_for_status_without_redirects(response)
         payload = response.json()
         if not isinstance(payload, dict) or "errors" not in payload:
             raise SyncError("Spritmonitor write outcome is ambiguous (missing errors field)")
@@ -391,7 +459,42 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
         })
     for bad in invalid:
         groups.append({"charge_ids": [str(bad["charge_id"])], "status": "blocked", "reason": bad["reason"]})
-    return groups
+    return sorted(groups, key=lambda group: (
+        group.get("date", date.max), group.get("odometer_km", 0), group.get("candidate_id", "")
+    ))
+
+
+def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, Any]:
+    return {
+        "tank_id": settings.sm_tank_id,
+        "date": datetime.strptime(candidate["date"], "%Y-%m-%d").strftime("%d.%m.%Y"),
+        "type": "notfull",
+        "odometer": candidate["odometer_km"],
+        "trip": candidate["trip_km"],
+        "quantity": candidate["quantity_kwh"],
+        "quantityunitid": 5,
+        "fuelsortid": settings.sm_fuelsort_id,
+        "attributes": ",".join(candidate["attributes"]),
+    }
+
+
+def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
+    """Bind confirmation to the displayed group, derived interval and exact write payload."""
+    confirmed_content = {
+        "candidate_id": candidate["candidate_id"],
+        "charge_ids": candidate["charge_ids"],
+        "dates": candidate["dates"],
+        "quantity_kwh": candidate["quantity_kwh"],
+        "odometer_km": candidate["odometer_km"],
+        "trip_km": candidate["trip_km"],
+        "tire_type": candidate["tire_type"],
+        "trailer_period": candidate["trailer_period"],
+        "attributes": candidate["attributes"],
+        "destination": {"sm_url": settings.sm_url, "sm_vehicle_id": settings.sm_vehicle_id},
+        "write_values": _write_values(candidate, settings),
+    }
+    encoded = json.dumps(confirmed_content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]], store: StateStore,
@@ -424,13 +527,31 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
     if inconsistent_existing_odometer:
         warnings.append("Spritmonitor odometers do not increase with entry dates; all writes are blocked until the history is reviewed.")
 
+    # Every proposed interval is calculated from the real latest Spritmonitor entry.
+    # Candidates are not projected as though an earlier proposal had already been written.
     last_odo = latest[2] if latest else None
     last_day = latest[1] if latest else None
     candidate_dates: set[date] = set()
+    invalid_groups_exist = any(group.get("status") == "blocked" for group in groups)
+    earlier_candidate_exists = False
     for group in groups:
         if group.get("status") == "blocked":
             continue
         day = group["date"]
+        group_last_day = date.fromisoformat(group["dates"][-1])
+        historical_or_boundary = False
+        if latest:
+            latest_day, latest_odo = latest[1], latest[2]
+            rounded_latest_odo = (int(latest_odo.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                                  if latest_odo is not None else None)
+            group_odo = Decimal(group["odometer_km"])
+            # Valid groups demonstrably before the existing history, and the boundary
+            # group itself, remain visible for review but are not pending writes.
+            historical_or_boundary = (
+                (group_last_day < latest_day and latest_odo is not None and group_odo < latest_odo)
+                or (day == latest_day and group_last_day == latest_day)
+                or (group_last_day <= latest_day and rounded_latest_odo == group["odometer_km"])
+            )
         tire = store.tire_for(day)
         group["date"] = day.isoformat()
         group["tire_type"] = tire
@@ -463,6 +584,10 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
             reasons.append("an existing Spritmonitor record has an unknown id, date, or odometer")
         if inconsistent_existing_odometer:
             reasons.append("existing Spritmonitor odometer history is inconsistent with dates")
+        if invalid_groups_exist:
+            reasons.append("an earlier or unorderable TeslaMate group is missing or invalid")
+        if earlier_candidate_exists and not historical_or_boundary:
+            reasons.append("an earlier TeslaMate candidate has not been written; only the first safe candidate may be confirmed")
         if group["multi_day_group"]:
             reasons.append("same odometer spans multiple dates; date/tire/trailer attribution is uncertain")
         if not tire:
@@ -509,9 +634,12 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
                 reasons.append("same-odometer group changed after a write attempt; new group contents remain visible for manual review")
         group["status"] = "eligible_for_explicit_write" if not reasons else "review_required"
         group["reasons"] = reasons
-        if not reasons:
-            last_odo = Decimal(group["odometer_km"])
-            last_day = day
+        group["write_fingerprint"] = _write_fingerprint(group, settings)
+        # Historical and boundary groups already represented by Spritmonitor do not
+        # block new work. An unresolved candidate after that boundary must block later
+        # candidates until a write is reflected in a fresh upstream snapshot.
+        if not historical_or_boundary:
+            earlier_candidate_exists = True
 
     return {
         "mode": "read_only_preview",
@@ -546,9 +674,11 @@ class Synchronizer:
             length_unit = tm.length_unit or ""
         return build_preview(charges, fuelings, self.store, self.settings, length_unit)
 
-    def write(self, candidate_id: str, confirmed: bool) -> dict[str, Any]:
+    def write(self, candidate_id: str, fingerprint: str, confirmed: bool) -> dict[str, Any]:
         if not confirmed:
             raise UnsafeWrite("confirm=true is required; writes are never triggered by preview")
+        if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+            raise UnsafeWrite("a 64-character preview fingerprint is required")
         self.settings.validate_write()
         if self.store.write_status(candidate_id):
             raise UnsafeWrite("this candidate has already been attempted; refusing retry")
@@ -560,23 +690,15 @@ class Synchronizer:
             raise UnsafeWrite("candidate no longer exists in the latest preview")
         if candidate["status"] != "eligible_for_explicit_write":
             raise UnsafeWrite("candidate is not safe to write: " + "; ".join(candidate.get("reasons", [])))
+        if not hmac.compare_digest(candidate["write_fingerprint"], fingerprint):
+            raise UnsafeWrite("preview content changed; review the latest preview and confirm its fingerprint")
         if self.store.write_status(candidate_id):
             raise UnsafeWrite("this candidate has already been attempted; refusing retry")
         _, sm = self._clients()
         reserved = self.store.reserve_write(candidate_id, candidate["quantity_kwh"], candidate["charge_ids"])
         if not reserved:
             raise UnsafeWrite("another request already reserved this candidate")
-        values: dict[str, Any] = {
-            "tank_id": self.settings.sm_tank_id,
-            "date": datetime.strptime(candidate["date"], "%Y-%m-%d").strftime("%d.%m.%Y"),
-            "type": "notfull",
-            "odometer": candidate["odometer_km"],
-            "trip": candidate["trip_km"],
-            "quantity": candidate["quantity_kwh"],
-            "quantityunitid": 5,
-            "fuelsortid": self.settings.sm_fuelsort_id,
-            "attributes": ",".join(candidate["attributes"]),
-        }
+        values = _write_values(candidate, self.settings)
         try:
             result = sm.add_fueling(values)
         except Exception as exc:
