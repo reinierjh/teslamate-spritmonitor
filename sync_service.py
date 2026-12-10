@@ -7,6 +7,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -98,6 +99,7 @@ class TeslaMateReader(Protocol):
 
 class SpritmonitorClient(Protocol):
     def fuelings(self) -> list[dict[str, Any]]: ...
+    def currencies(self) -> list[dict[str, Any]]: ...
     def add_fueling(self, values: dict[str, Any]) -> dict[str, Any]: ...
 
 
@@ -109,6 +111,8 @@ class Settings:
     sm_vehicle_id: int | None
     sm_tank_id: int | None
     sm_fuelsort_id: int | None
+    sm_currency_id: int | None
+    teslamate_cost_currency: str
     sm_bearer_token: str
     sm_application_id: str
     sync_api_token: str
@@ -128,6 +132,8 @@ class Settings:
             sm_vehicle_id=integer("SPRITMONITOR_VEHICLE_ID"),
             sm_tank_id=integer("SPRITMONITOR_TANK_ID"),
             sm_fuelsort_id=integer("SPRITMONITOR_FUELSORT_ID"),
+            sm_currency_id=integer("SPRITMONITOR_CURRENCY_ID"),
+            teslamate_cost_currency=os.getenv("TESLAMATE_COST_CURRENCY", "").strip(),
             sm_bearer_token=os.getenv("SPRITMONITOR_BEARER_TOKEN", ""),
             sm_application_id=os.getenv("SPRITMONITOR_APPLICATION_ID", ""),
             sync_api_token=os.getenv("SYNC_API_TOKEN", ""),
@@ -153,6 +159,10 @@ class Settings:
         self.validate_read()
         if not self.sm_tank_id or not self.sm_fuelsort_id:
             raise SyncError("SPRITMONITOR_TANK_ID and SPRITMONITOR_FUELSORT_ID are required for writes")
+        if self.sm_currency_id is None or self.sm_currency_id < 0:
+            raise SyncError("SPRITMONITOR_CURRENCY_ID must be explicitly configured (0 is valid)")
+        if not self.teslamate_cost_currency:
+            raise SyncError("TESLAMATE_COST_CURRENCY is required to identify TeslaMate charge costs")
         if not self.sync_api_token:
             raise SyncError("Writes are disabled until SYNC_API_TOKEN is configured")
         if len(self.sync_api_token) < 32:
@@ -265,9 +275,29 @@ class SpritmonitorApi:
             if offset > MAX_FUELINGS_SCAN:
                 raise SyncError("Spritmonitor has 10,000+ entries; refusing an incomplete duplicate check")
 
+    def currencies(self) -> list[dict[str, Any]]:
+        """Fetch the official currency ID/name mapping; never infer an ID from locale."""
+        response = self.session.get(f"{self.base_url}/currencies.json", headers=self.headers,
+                                    timeout=(5, 30), allow_redirects=False)
+        _raise_for_status_without_redirects(response)
+        payload = response.json()
+        if not isinstance(payload, list) or any(
+            not isinstance(item, dict) or isinstance(item.get("id"), bool)
+            or not isinstance(item.get("id"), int) or not isinstance(item.get("name"), str)
+            for item in payload
+        ):
+            raise SyncError("Spritmonitor currencies response did not match the documented id/name array")
+        return payload
+
     def add_fueling(self, values: dict[str, Any]) -> dict[str, Any]:
-        if values.get("price") is not None:
-            raise UnsafeWrite("This service deliberately does not invent or transfer uncertain costs")
+        price = _as_number(values.get("price"))
+        if price is None or price < 0:
+            raise UnsafeWrite("A known, non-negative TeslaMate total cost is required for writes")
+        currency_id = values.get("currencyid")
+        if isinstance(currency_id, bool) or not isinstance(currency_id, int) or currency_id < 0:
+            raise UnsafeWrite("A verified Spritmonitor currency ID is required for writes")
+        if values.get("pricetype") != 0:
+            raise UnsafeWrite("Spritmonitor price type must explicitly be 0 (total price)")
         url = f"{self.base_url}/vehicle/{self.vehicle_id}/tank/{values.pop('tank_id')}/fueling.json"
         # No retries: Spritmonitor's mutation endpoint is GET and has no idempotency key.
         response = self.session.get(url, params=values, headers=self.headers,
@@ -385,6 +415,21 @@ def _as_number(value: Any) -> Decimal | None:
         return None
 
 
+def _currency_name_matches(currency_code: str, api_name: Any) -> bool:
+    """Match the configured ISO code to the API's name, including a common EUR label."""
+    if not isinstance(api_name, str):
+        return False
+    code = re.sub(r"[^A-Z0-9]+", " ", currency_code.upper()).strip()
+    name = re.sub(r"[^A-Z0-9]+", " ", api_name.upper()).strip()
+    if not code or not name:
+        return False
+    if name == code:
+        return True
+    # The official schema's name example is "EUR", but consumers may label that same
+    # currency as "Euro". Accept this unambiguous alias without inferring any numeric ID.
+    return code == "EUR" and name in {"EURO", "EUROS", "EURO EUR", "EUR EURO"}
+
+
 def _charge_date(charge: dict[str, Any], timezone: ZoneInfo) -> date | None:
     value = charge.get("start_date")
     if not isinstance(value, str) or not value:
@@ -420,14 +465,13 @@ def _candidate_id(odometer: int) -> str:
 def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[str, Any]]:
     """Aggregate completed sessions with the same rounded kilometre reading."""
     timezone = ZoneInfo(timezone_name)
-    grouped: dict[int, list[tuple[dict[str, Any], date, Decimal]]] = {}
+    grouped: dict[int, list[tuple[dict[str, Any], date, Decimal | None, str, Decimal | None, str]]] = {}
     invalid: list[dict[str, Any]] = []
     for charge in charges:
-        energy = _as_number(charge.get("charge_energy_added"))
         odometer = _as_number(charge.get("odometer"))
         day = _charge_date(charge, timezone)
-        if energy is None or energy <= 0 or odometer is None or odometer <= 0 or day is None or charge.get("charge_id") is None:
-            invalid.append({"charge_id": charge.get("charge_id"), "reason": "missing or invalid charge ID, date, odometer, or charge_energy_added"})
+        if odometer is None or odometer <= 0 or day is None or charge.get("charge_id") is None:
+            invalid.append({"charge_id": charge.get("charge_id"), "reason": "missing or invalid charge ID, date, or odometer"})
             continue
         if charge.get("end_date") in (None, ""):
             invalid.append({"charge_id": charge.get("charge_id"), "reason": "charge has not completed"})
@@ -440,22 +484,110 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
         elif unit != "km":
             raise SyncError("Unknown TeslaMate odometer unit; refusing to create kilometer records")
         km = int(odometer.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        grouped.setdefault(km, []).append((charge, day, energy))
+        raw_used = charge.get("charge_energy_used")
+        energy_used = _as_number(raw_used)
+        if raw_used in (None, ""):
+            energy_used_status = "missing"
+        elif energy_used is None or energy_used <= 0:
+            energy_used_status = "invalid"
+            energy_used = None
+        else:
+            energy_used_status = "valid"
+        raw_cost = charge.get("cost")
+        cost = _as_number(raw_cost)
+        if raw_cost in (None, ""):
+            cost_status = "missing"
+        elif cost is None or cost < 0:
+            cost_status = "invalid"
+            cost = None
+        elif cost == 0:
+            # TeslaMateApi currently emits COALESCE(cost, 0), so the response cannot
+            # distinguish a genuinely free charge from an absent source cost.
+            cost_status = "ambiguous_zero"
+            cost = None
+        else:
+            cost_status = "valid"
+        grouped.setdefault(km, []).append((charge, day, energy_used, energy_used_status, cost, cost_status))
 
     groups = []
     for km, entries in sorted(grouped.items()):
         entries.sort(key=lambda item: (item[1], str(item[0].get("start_date", "")), str(item[0].get("charge_id", ""))))
-        dates = sorted({day.isoformat() for _, day, _ in entries})
+        dates = sorted({day.isoformat() for _, day, _, _, _, _ in entries})
         ids = [str(item[0].get("charge_id", "")) for item in entries]
-        quantity = sum((energy for _, _, energy in entries), Decimal("0"))
+        missing_used_ids = [str(charge.get("charge_id", "")) for charge, _, _, status, _, _ in entries if status == "missing"]
+        invalid_used_ids = [str(charge.get("charge_id", "")) for charge, _, _, status, _, _ in entries if status == "invalid"]
+        energy_used_status = "invalid" if invalid_used_ids else "missing" if missing_used_ids else "valid"
+        quantity = (sum((energy for _, _, energy, _, _, _ in entries if energy is not None), Decimal("0"))
+                    if energy_used_status == "valid" else None)
+        missing_cost_ids = [str(charge.get("charge_id", "")) for charge, _, _, _, _, status in entries if status == "missing"]
+        invalid_cost_ids = [str(charge.get("charge_id", "")) for charge, _, _, _, _, status in entries if status == "invalid"]
+        ambiguous_zero_cost_ids = [str(charge.get("charge_id", "")) for charge, _, _, _, _, status in entries
+                                   if status == "ambiguous_zero"]
+        if ambiguous_zero_cost_ids:
+            cost_status = "ambiguous_zero"
+        elif invalid_cost_ids:
+            cost_status = "invalid"
+        elif missing_cost_ids and len(missing_cost_ids) < len(entries):
+            cost_status = "incomplete"
+        elif missing_cost_ids:
+            cost_status = "missing"
+        else:
+            cost_status = "valid"
+        # A cost total is only exposed when every completed session in this group has
+        # a valid cost. In particular, never present a misleading partial sum.
+        exact_cost = (sum((cost for _, _, _, _, cost, _ in entries if cost is not None), Decimal("0"))
+                      if cost_status == "valid" else None)
+        exact_used_inputs = [
+            [str(charge.get("charge_id", "")), status, format(energy, "f") if energy is not None else None]
+            for charge, _, energy, status, _, _ in entries
+        ]
+        energy_used_input_fingerprint = hashlib.sha256(json.dumps(
+            exact_used_inputs, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")).hexdigest()
+        exact_cost_inputs = [
+            [str(charge.get("charge_id", "")), status, format(cost, "f") if cost is not None else None]
+            for charge, _, _, _, cost, status in entries
+        ]
+        cost_input_fingerprint = hashlib.sha256(json.dumps(
+            exact_cost_inputs, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")).hexdigest()
+        cost_details = []
+        if missing_cost_ids:
+            cost_details.append("missing costs for charge IDs " + ", ".join(missing_cost_ids))
+        if invalid_cost_ids:
+            cost_details.append("invalid costs for charge IDs " + ", ".join(invalid_cost_ids))
+        if ambiguous_zero_cost_ids:
+            cost_details.append(
+                "ambiguous zero costs for charge IDs " + ", ".join(ambiguous_zero_cost_ids)
+                + "; TeslaMateApi COALESCE(cost,0) cannot distinguish free from missing"
+            )
+        used_details = []
+        if missing_used_ids:
+            used_details.append("missing charge_energy_used for charge IDs " + ", ".join(missing_used_ids))
+        if invalid_used_ids:
+            used_details.append("invalid/non-positive charge_energy_used for charge IDs " + ", ".join(invalid_used_ids))
         groups.append({
             "candidate_id": _candidate_id(km),
             "charge_ids": ids,
             "date": entries[0][1],
             "dates": dates,
             "odometer_km": km,
-            "quantity_kwh": float(quantity.quantize(Decimal("0.001"))),
+            "quantity_kwh": float(quantity.quantize(Decimal("0.001"))) if quantity is not None else None,
+            "energy_used_status": energy_used_status,
+            "energy_used_missing_charge_ids": missing_used_ids,
+            "energy_used_invalid_charge_ids": invalid_used_ids,
+            "energy_used_note": "; ".join(used_details) if used_details else "TeslaMate charge_energy_used estimate; not a physical measurement",
+            "energy_used_input_fingerprint": energy_used_input_fingerprint,
+            "cost_status": cost_status,
+            "cost_input_fingerprint": cost_input_fingerprint,
+            "cost_missing_charge_ids": missing_cost_ids,
+            "cost_invalid_charge_ids": invalid_cost_ids,
+            "cost_ambiguous_zero_charge_ids": ambiguous_zero_cost_ids,
+            "price": float(exact_cost) if exact_cost is not None else None,
+            "price_exact": format(exact_cost, "f") if exact_cost is not None else None,
+            "cost_note": "; ".join(cost_details) if cost_details else "Sum of TeslaMate costs for every completed session",
             "multi_day_group": len(dates) > 1,
+            "multi_session_group": len(entries) > 1,
         })
     for bad in invalid:
         groups.append({"charge_ids": [str(bad["charge_id"])], "status": "blocked", "reason": bad["reason"]})
@@ -475,6 +607,9 @@ def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, An
         "quantityunitid": 5,
         "fuelsortid": settings.sm_fuelsort_id,
         "attributes": ",".join(candidate["attributes"]),
+        "price": candidate["price_exact"],
+        "pricetype": 0,
+        "currencyid": settings.sm_currency_id,
     }
 
 
@@ -487,10 +622,21 @@ def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
         "quantity_kwh": candidate["quantity_kwh"],
         "odometer_km": candidate["odometer_km"],
         "trip_km": candidate["trip_km"],
+        "quantity_kwh": candidate.get("quantity_kwh"),
+        "energy_used_status": candidate.get("energy_used_status"),
+        "energy_used_input_fingerprint": candidate.get("energy_used_input_fingerprint"),
         "tire_type": candidate["tire_type"],
         "trailer_period": candidate["trailer_period"],
         "attributes": candidate["attributes"],
-        "destination": {"sm_url": settings.sm_url, "sm_vehicle_id": settings.sm_vehicle_id},
+        "price": candidate.get("price_exact"),
+        "cost_status": candidate.get("cost_status"),
+        "cost_input_fingerprint": candidate.get("cost_input_fingerprint"),
+        "source_currency": settings.teslamate_cost_currency,
+        "destination": {
+            "sm_url": settings.sm_url,
+            "sm_vehicle_id": settings.sm_vehicle_id,
+            "currency_id": settings.sm_currency_id,
+        },
         "write_values": _write_values(candidate, settings),
     }
     encoded = json.dumps(confirmed_content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -498,7 +644,8 @@ def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
 
 
 def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]], store: StateStore,
-                  settings: Settings, length_unit: str = "km") -> dict[str, Any]:
+                  settings: Settings, length_unit: str = "km", currency_verified: bool | None = None,
+                  currency_error: str | None = None) -> dict[str, Any]:
     # TeslaMateApi's envelope-level unit is authoritative (not present on each charge).
     normalized_charges = []
     for item in charges:
@@ -515,7 +662,20 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
     ))
     trailer_days = {entry["date"]: entry["trailer"] for entry in store.trailer_days()}
     tire_rows = store.tires()
-    warnings = ["TeslaMateApi does not provide reliable cost data for this integration; price/currency are omitted."]
+    if currency_verified is None:
+        currency_verified = (settings.sm_currency_id is not None and settings.sm_currency_id >= 0
+                             and bool(settings.teslamate_cost_currency))
+    warnings: list[str] = [
+        "charge_energy_used is a TeslaMate-side charging estimate, not a physical meter measurement.",
+        "The inspected TeslaMateApi /charges implementation emits charge_energy_used as COALESCE(GREATEST(charge_energy_used, charge_energy_added),0); the raw used source cannot be distinguished in that API response.",
+        "TeslaMateApi /charges emits cost as COALESCE(cost,0); a zero cost is ambiguous between a free charge and a missing cost, so it is never treated as a verified zero.",
+    ]
+    currency_configured = (settings.sm_currency_id is not None and settings.sm_currency_id >= 0
+                           and bool(settings.teslamate_cost_currency))
+    if not currency_configured:
+        warnings.append("Set TESLAMATE_COST_CURRENCY and SPRITMONITOR_CURRENCY_ID explicitly; currency is never inferred.")
+    elif not currency_verified:
+        warnings.append(currency_error or "Configured cost currency could not be verified against Spritmonitor /currencies.json.")
     boundary = None
     if latest:
         fueling, day, odo = latest
@@ -526,6 +686,10 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         warnings.append("At least one existing Spritmonitor entry has an unknown id, date, or odometer; all writes are blocked until records can be reviewed.")
     if inconsistent_existing_odometer:
         warnings.append("Spritmonitor odometers do not increase with entry dates; all writes are blocked until the history is reviewed.")
+    if any(group.get("multi_session_group") for group in groups):
+        warnings.append("Groups containing multiple completed TeslaMate sessions require manual review; overlap or double counting cannot be excluded.")
+    if any(group.get("energy_used_status") != "valid" for group in groups if group.get("candidate_id")):
+        warnings.append("A charge group has missing or invalid charge_energy_used; its kWh total is omitted and writes are blocked.")
 
     # Every proposed interval is calculated from the real latest Spritmonitor entry.
     # Candidates are not projected as though an earlier proposal had already been written.
@@ -579,10 +743,20 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         }
         group["trailer"] = trailer_used
         group["attributes"] = [value for value in [tire, "trailer" if trailer_used is True else None] if value]
-        group["price"] = None
-        group["cost_note"] = "Omitted: no verified cost source"
+        group["price_currency"] = settings.teslamate_cost_currency or None
+        group["price_currency_id"] = settings.sm_currency_id
+        group["price_currency_verified"] = bool(currency_verified and currency_configured)
         group["trip_km"] = None
         reasons: list[str] = []
+        if group.get("cost_status") != "valid":
+            cost_status = group.get("cost_status", "missing")
+            reasons.append(f"TeslaMate charge cost is {cost_status}; all completed-session costs are required")
+            if cost_status == "ambiguous_zero":
+                reasons.append("TeslaMateApi COALESCE(cost,0) makes zero ambiguous between a free charge and missing cost; no distinction is inferred")
+        if not currency_configured:
+            reasons.append("TeslaMate cost currency and Spritmonitor currency ID must both be explicitly configured")
+        elif not currency_verified:
+            reasons.append(currency_error or "configured currency ID does not match TeslaMate cost currency in Spritmonitor /currencies.json")
         if unknown_existing:
             reasons.append("an existing Spritmonitor record has an unknown id, date, or odometer")
         if inconsistent_existing_odometer:
@@ -593,6 +767,10 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
             reasons.append("an earlier TeslaMate candidate has not been written; only the first safe candidate may be confirmed")
         if group["multi_day_group"]:
             reasons.append("same odometer spans multiple dates; date/tire/trailer attribution is uncertain")
+        if group["energy_used_status"] != "valid":
+            reasons.append(f"TeslaMate charge_energy_used is {group['energy_used_status']}; all completed-session values must be known and positive")
+        if group["multi_session_group"]:
+            reasons.append("multiple TeslaMate sessions share this rounded odometer; possible overlap/double counting cannot be excluded and manual verification is required")
         if not tire:
             reasons.append("no tire type configured for this effective date")
         if latest and ((day == latest[1]) or (latest[2] is not None and group["odometer_km"] == int(latest[2].quantize(Decimal("1"), rounding=ROUND_HALF_UP)))):
@@ -623,7 +801,8 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
             previous_ids = set(journal.get("snapshot_charge_ids") or [])
             current_ids = set(group["charge_ids"])
             previous_quantity = journal.get("snapshot_quantity")
-            quantity_delta = (group["quantity_kwh"] - previous_quantity) if previous_quantity is not None else None
+            quantity_delta = (group["quantity_kwh"] - previous_quantity
+                              if group["quantity_kwh"] is not None and previous_quantity is not None else None)
             if current_ids != previous_ids or (quantity_delta is not None and abs(quantity_delta) >= 0.001):
                 group["group_growth"] = {
                     "changed_since_write_attempt": True,
@@ -644,6 +823,23 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
 
     return {
         "mode": "read_only_preview",
+        "cost_contract": {
+            "source": "TeslaMate charge cost",
+            "aggregation": "sum every completed session at the rounded odometer; no partial sums",
+            "zero_policy": "ambiguous_zero; TeslaMateApi COALESCE(cost,0) prevents distinguishing free from missing",
+            "currency": settings.teslamate_cost_currency or None,
+            "currency_id": settings.sm_currency_id,
+            "currency_verified": bool(currency_verified and currency_configured),
+            "price_type": 0,
+        },
+        "energy_contract": {
+            "source_field": "charge_energy_used",
+            "source_description": "TeslaMate-side charging estimate; not a physical measurement",
+            "api_implementation_note": "Current inspected TeslaMateApi /charges source calculates this field as COALESCE(GREATEST(charge_energy_used, charge_energy_added),0); raw used-source presence is not exposed separately.",
+            "aggregation": "sum only if every session in the rounded-odometer group has a finite positive charge_energy_used",
+            "invalid_group_quantity": None,
+            "multi_session_groups": "review_required; potential overlap/double counting cannot be ruled out",
+        },
         "boundary": boundary,
         "items": groups,
         "warnings": warnings,
@@ -665,15 +861,35 @@ class Synchronizer:
                                                   self.settings.sm_bearer_token, self.settings.sm_application_id)
         return tm, sm
 
+    def _verify_currency(self, sm: SpritmonitorClient) -> tuple[bool, str | None]:
+        currency_id = self.settings.sm_currency_id
+        source_currency = self.settings.teslamate_cost_currency.strip().upper()
+        if currency_id is None or currency_id < 0 or not source_currency:
+            return False, "TESLAMATE_COST_CURRENCY and a non-negative SPRITMONITOR_CURRENCY_ID are required"
+        try:
+            currencies = sm.currencies()
+        except Exception as exc:
+            return False, f"Unable to verify currency via Spritmonitor /currencies.json ({type(exc).__name__})"
+        matching_ids = [item for item in currencies if item.get("id") == currency_id]
+        if len(matching_ids) != 1:
+            return False, f"Spritmonitor currency ID {currency_id} was not uniquely found in /currencies.json"
+        name = matching_ids[0].get("name")
+        if not _currency_name_matches(source_currency, name):
+            return False, (f"Spritmonitor currency ID {currency_id} does not match configured TeslaMate cost currency "
+                           f"{source_currency!r}")
+        return True, None
+
     def preview(self) -> dict[str, Any]:
         tm, sm = self._clients()
         charges = tm.charges()
         fuelings = sm.fuelings()
+        currency_verified, currency_error = self._verify_currency(sm)
         # TeslaMateApi reports the configured distance unit in data.units.
         length_unit = "km"
         if isinstance(tm, TeslaMateApi):
             length_unit = tm.length_unit or ""
-        return build_preview(charges, fuelings, self.store, self.settings, length_unit)
+        return build_preview(charges, fuelings, self.store, self.settings, length_unit,
+                             currency_verified, currency_error)
 
     def write(self, candidate_id: str, fingerprint: str, confirmed: bool) -> dict[str, Any]:
         if not confirmed:
@@ -696,6 +912,9 @@ class Synchronizer:
         if self.store.write_status(candidate_id):
             raise UnsafeWrite("this candidate has already been attempted; refusing retry")
         _, sm = self._clients()
+        currency_verified, currency_error = self._verify_currency(sm)
+        if not currency_verified:
+            raise UnsafeWrite(currency_error or "Spritmonitor currency is not verified")
         reserved = self.store.reserve_write(candidate_id, candidate["quantity_kwh"], candidate["charge_ids"])
         if not reserved:
             raise UnsafeWrite("another request already reserved this candidate")

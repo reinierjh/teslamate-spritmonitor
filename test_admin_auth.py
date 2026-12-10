@@ -78,3 +78,28 @@ def test_mutation_is_disabled_when_api_token_is_not_configured(admin_client):
     )
 
     assert response.status_code == 403
+
+
+def test_ui_config_defaults_to_proxy_auth_disabled(admin_client, monkeypatch):
+    client, _module, _token = admin_client
+    monkeypatch.delenv("UI_PROXY_MANAGED_AUTH", raising=False)
+
+    response = client.get("/api/v1/ui-config")
+
+    assert response.status_code == 200
+    assert response.json() == {"proxy_managed_auth": False}
+
+
+def test_ui_config_opt_in_does_not_bypass_admin_token(admin_client, monkeypatch):
+    client, _module, _token = admin_client
+    monkeypatch.setenv("UI_PROXY_MANAGED_AUTH", "true")
+
+    config = client.get("/api/v1/ui-config")
+    protected = client.put(
+        "/api/v1/tyres",
+        json={"effective_date": "2026-01-01", "tire_type": "wintertires"},
+    )
+
+    assert config.status_code == 200
+    assert config.json() == {"proxy_managed_auth": True}
+    assert protected.status_code == 401

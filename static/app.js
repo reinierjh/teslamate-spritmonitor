@@ -3,6 +3,8 @@
 
   const state = {
     token: "",
+    proxyManagedAuth: false,
+    uiConfigResolved: false,
     preview: null,
     tyres: [],
     trailerDays: [],
@@ -18,28 +20,38 @@
   const dialogSubmit = el("dialog-submit");
 
   const tireNames = {
-    summertires: "Zomerbanden",
-    wintertires: "Winterbanden",
-    allyeartires: "All-seasonbanden",
+    summertires: "Summer tyres",
+    wintertires: "Winter tyres",
+    allyeartires: "All-season tyres",
   };
 
   const reasonTranslations = [
-    ["missing or invalid charge ID, date, odometer, or charge_energy_added", "Het sessie-ID, de datum, kilometerstand of geladen energie ontbreekt of is ongeldig."],
-    ["charge has not completed", "Deze laadsessie is nog niet afgerond."],
-    ["Latest existing entry is a boundary: same-date/same-odometer charges require manual review and are never auto-written.", "De meest recente Spritmonitor-registratie vormt een grens. Dezelfde datum of kilometerstand vraagt om handmatige controle."],
-    ["an existing Spritmonitor record has an unknown id, date, or odometer", "Een bestaande Spritmonitor-registratie mist een herkenbaar ID, een datum of kilometerstand. Schrijven blijft geblokkeerd tot de historie is gecontroleerd."],
-    ["existing Spritmonitor odometer history is inconsistent with dates", "De kilometerstanden in Spritmonitor lopen niet logisch op met de datums. Controleer de historie voordat je verdergaat."],
-    ["same odometer spans multiple dates; date/tire/trailer attribution is uncertain", "Dezelfde kilometerstand komt op meerdere dagen voor. De juiste datum, banden en aanhanger zijn daardoor onzeker."],
-    ["no tire type configured for this effective date", "Voor deze datum is geen bandtype ingesteld."],
-    ["trailer use is not explicitly confirmed for every day since the previous Spritmonitor entry", "Alleen dagen waarop een aanhanger is gebruikt worden vastgelegd; niet-gemelde dagen gelden als Nee."],
-    ["existing latest-entry boundary is uncertain", "De grens met de meest recente Spritmonitor-registratie is onzeker."],
-    ["charge is not strictly after the latest Spritmonitor record", "Deze laadbeurt valt niet aantoonbaar na de meest recente Spritmonitor-registratie."],
-    ["no previous odometer exists to calculate trip distance", "Er is geen eerdere kilometerstand om de gereden afstand te berekenen."],
-    ["trip distance is not positive", "De berekende afstand is nul of negatief."],
-    ["possible duplicate matches an existing entry; existing records are never modified", "Deze laadbeurt kan overeenkomen met een bestaande registratie. Bestaande registraties worden nooit aangepast."],
-    ["another TeslaMate group on this date may duplicate a Spritmonitor entry", "Er is nog een TeslaMate-groep op dezelfde dag. Dit kan een dubbele registratie opleveren."],
-    ["same-odometer group changed after a write attempt; new group contents remain visible for manual review", "Deze laadgroep is veranderd sinds een eerdere schrijfpoging. Controleer de gewijzigde gegevens handmatig; de groep wordt niet opnieuw verstuurd."],
+    ["missing or invalid charge ID, date, odometer, or charge_energy_used", "The session ID, date, odometer reading or TeslaMate energy used is missing or invalid."],
+    ["charge has not completed", "This charging session has not finished yet."],
+    ["Latest existing entry is a boundary: same-date/same-odometer charges require manual review and are never auto-written.", "The latest Spritmonitor entry is a boundary. Sessions on the same date or with the same odometer reading need manual review."],
+    ["an existing Spritmonitor record has an unknown id, date, or odometer", "An existing Spritmonitor entry has no recognisable ID, date or odometer reading. Writing stays blocked until the history is checked."],
+    ["existing Spritmonitor odometer history is inconsistent with dates", "The odometer readings in Spritmonitor do not follow the dates in order. Check the history before continuing."],
+    ["same odometer spans multiple dates; date/tire/trailer attribution is uncertain", "The same odometer reading appears on multiple dates. Review the sessions to avoid counting the same distance twice or assigning the wrong date, tyre type or trailer status."],
+    ["no tire type configured for this effective date", "No tyre type is set for this date."],
+    ["trailer use is not explicitly confirmed for every day since the previous Spritmonitor entry", "Trailer days have not been confirmed for the full period since the previous Spritmonitor entry."],
+    ["existing latest-entry boundary is uncertain", "The boundary at the latest Spritmonitor entry is unclear."],
+    ["charge is not strictly after the latest Spritmonitor record", "This session is not clearly later than the latest Spritmonitor entry."],
+    ["no previous odometer exists to calculate trip distance", "There is no earlier odometer reading to calculate the distance travelled."],
+    ["trip distance is not positive", "The calculated distance is zero or less."],
+    ["possible duplicate matches an existing entry; existing records are never modified", "This session may match an existing entry. Existing entries are never changed."],
+    ["another TeslaMate group on this date may duplicate a Spritmonitor entry", "Another TeslaMate group exists for this date and may create a duplicate Spritmonitor entry."],
+    ["same-odometer group changed after a write attempt; new group contents remain visible for manual review", "This charging group changed after a previous write attempt. Review the updated details manually; the group will not be sent again."],
   ];
+
+  function costReasonTranslation(reason) {
+    const text = String(reason || "");
+    const concernsCosts = /(?:costs?|prices?|currency|currencies|amount)/i.test(text);
+    const concernsUncertainty = /(?:unknown|incomplete|missing|invalid|omitted|unclear|uncertain|unverified|not verified|not provided|not available|must be complete|requires? complete)/i.test(text);
+    if (concernsCosts && concernsUncertainty) {
+      return "The full charging cost or currency is unknown or incomplete. Writing stays blocked until the total is clear.";
+    }
+    return "";
+  }
 
   function setAppMessage(message, kind = "info") {
     appMessage.textContent = message;
@@ -49,11 +61,20 @@
 
   function translatedReason(reason) {
     const text = String(reason || "");
+    const costTranslation = costReasonTranslation(text);
+    if (costTranslation) return costTranslation;
     const found = reasonTranslations.find(([source]) => text.includes(source));
     if (found) return found[1];
+    if (/same[- ]odometer(?: reading)?/i.test(text) && /multiple|more than one|duplicate|double count/i.test(text)) {
+      return "Multiple sessions share the same odometer reading. Review them to avoid counting the same distance twice.";
+    }
     const journal = text.match(/write previously attempted; journal status is ([\w-]+)/i);
-    if (journal) return `Er is al een schrijfpoging gedaan (status: ${journal[1]}). Deze kandidaat wordt niet opnieuw verstuurd.`;
-    return text || "Deze laadbeurt vraagt om controle.";
+    if (journal) return `A write was already attempted (status: ${journal[1]}). This entry will not be sent again.`;
+    return text || "This session needs review.";
+  }
+
+  function currentLocale() {
+    return document.documentElement?.dataset.locale || document.documentElement?.lang || "en-GB";
   }
 
   function dateLabel(value) {
@@ -63,7 +84,7 @@
     const parsed = new Date(`${match[1]}-${match[2]}-${match[3]}T12:00:00`);
     return Number.isNaN(parsed.getTime())
       ? String(value)
-      : new Intl.DateTimeFormat("nl-NL", { day: "numeric", month: "long", year: "numeric" }).format(parsed);
+      : new Intl.DateTimeFormat(currentLocale(), { day: "numeric", month: "long", year: "numeric" }).format(parsed);
   }
 
   function isValidDate(value) {
@@ -78,7 +99,7 @@
 
   function numberLabel(value, maximumFractionDigits = 0) {
     if (value === null || value === undefined || value === "" || !Number.isFinite(Number(value))) return "—";
-    return new Intl.NumberFormat("nl-NL", { maximumFractionDigits }).format(Number(value));
+    return new Intl.NumberFormat(currentLocale(), { maximumFractionDigits }).format(Number(value));
   }
 
   function element(tag, className, text) {
@@ -94,24 +115,31 @@
 
   function humanApiError(error, operation) {
     const text = String(error?.message || "");
-    if (text.includes("HTTP 401")) return "Je token is niet geaccepteerd. Controleer het token en probeer opnieuw.";
-    if (text.includes("HTTP 403")) return "Wijzigen staat op de server uit. Controleer of SYNC_API_TOKEN is ingesteld.";
-    if (text.includes("HTTP 409")) return "De bevestigde gegevens zijn verouderd of niet meer schrijfbaar. Vernieuw de preview en controleer de actuele gegevens voordat je opnieuw bevestigt.";
-    return `${operation} is niet gelukt. ${text || "Controleer de verbinding en probeer opnieuw."}`;
+    const costTranslation = costReasonTranslation(text);
+    if (costTranslation) return costTranslation;
+    if (text.includes("HTTP 401")) return "Your token was not accepted. Check it and try again.";
+    if (text.includes("HTTP 403")) return "Writing is disabled by the server. Check that you have permission to make changes.";
+    if (text.includes("HTTP 409")) return "The confirmed details are out of date or can no longer be written. Refresh the preview and check the latest details before trying again.";
+    return `${operation} failed. ${text || "Check your connection and try again."}`;
   }
 
   async function request(path, options = {}) {
     const method = (options.method || "GET").toUpperCase();
     const headers = new Headers(options.headers || {});
     if (options.body !== undefined) headers.set("Content-Type", "application/json");
-    if (method !== "GET") {
-      if (!state.token) throw new Error("Vul eerst je lokale API-token in.");
+    if (method !== "GET" && !state.uiConfigResolved) {
+      throw new Error("Access settings are still being checked. Try again in a moment.");
+    }
+    if (state.proxyManagedAuth) {
+      headers.delete("X-Sync-API-Token");
+    } else if (method !== "GET") {
+      if (!state.token) throw new Error("Enter your API token first.");
       headers.set("X-Sync-API-Token", state.token);
     }
 
     const response = await fetch(path, { ...options, method, headers, cache: "no-store" });
     let payload = null;
-    try { payload = await response.json(); } catch { /* lege of niet-JSON respons */ }
+      try { payload = await response.json(); } catch { /* Empty or non-JSON response. */ }
     if (!response.ok) {
       const detail = typeof payload?.detail === "string" ? payload.detail : "";
       throw new Error(`HTTP ${response.status}${detail ? ` — ${detail}` : ""}`);
@@ -122,30 +150,54 @@
   function updateTokenUi() {
     const ready = Boolean(state.token);
     const status = el("token-status");
-    status.textContent = ready ? "Token staat alleen in dit tabblad" : "Token niet ingevuld";
+    const managed = state.proxyManagedAuth;
+    el("token-entry").hidden = managed;
+    el("access-copy").textContent = managed
+      ? "Your authenticated proxy manages access. You do not need a separate API token."
+      : "Enter your API token only when saving settings or writing an entry. It stays in this tab and is never stored.";
+    status.textContent = ready ? "Token stays in this tab only" : "No token entered";
     status.parentElement.dataset.ready = String(ready);
     el("token-note").dataset.ready = String(ready);
     updateWriteGates();
   }
 
   function updateWriteGates() {
+    const authReady = state.uiConfigResolved && (state.proxyManagedAuth || Boolean(state.token));
     document.querySelectorAll(".candidate-write").forEach((button) => {
       const checkbox = button.closest(".candidate-actions")?.querySelector(".candidate-confirm input");
-      button.disabled = !state.token || !checkbox?.checked;
+      button.disabled = !authReady || !checkbox?.checked;
       const note = button.closest(".candidate-card")?.querySelector(".write-gate-note");
       if (note) {
-        note.textContent = !state.token
-          ? "Vul je token in om door te gaan."
+        note.textContent = !state.uiConfigResolved
+          ? "Checking access settings…"
+          : !authReady
+            ? "Enter your token to continue."
           : checkbox?.checked
             ? ""
-            : "Vink aan nadat je de gegevens hebt gecontroleerd.";
-        note.hidden = Boolean(state.token && checkbox?.checked);
+            : "Tick the box after checking the details.";
+        note.hidden = Boolean(authReady && checkbox?.checked);
       }
     });
     document.querySelectorAll(".setting-form button[type='submit']").forEach((button) => {
-      button.disabled = !state.token || button.form?.dataset.busy === "true";
+      button.disabled = !authReady || button.form?.dataset.busy === "true";
     });
-    dialogSubmit.disabled = !confirmCheck.checked || !state.token || state.writing;
+    dialogSubmit.disabled = !confirmCheck.checked || !authReady || state.writing;
+  }
+
+  async function loadUiConfig() {
+    try {
+      const config = await request("/api/v1/ui-config");
+      state.proxyManagedAuth = config?.proxy_managed_auth === true;
+    } catch {
+      // Unknown configuration keeps the existing API-token flow enabled.
+      state.proxyManagedAuth = false;
+    }
+    state.uiConfigResolved = true;
+    if (state.proxyManagedAuth) {
+      state.token = "";
+      tokenInput.value = "";
+    }
+    updateTokenUi();
   }
 
   function renderAlerts(payload) {
@@ -155,11 +207,13 @@
     warnings.forEach((warning) => {
       let text = String(warning);
       if (text.includes("price/currency are omitted")) {
-        text = "Kosten en valuta ontbreken in deze koppeling, dus worden niet overgenomen.";
+        text = "Costs and currency are not available from this source, so they will not be included.";
+      } else if (costReasonTranslation(text)) {
+        text = costReasonTranslation(text);
       } else if (text.includes("unknown id, date, or odometer")) {
-        text = "Een bestaande Spritmonitor-registratie mist een herkenbaar ID, een datum of kilometerstand. Alle schrijfacties blijven geblokkeerd tot de historie is gecontroleerd.";
+        text = "An existing Spritmonitor entry has no recognisable ID, date or odometer reading. Writing stays blocked until the history is checked.";
       } else if (text.includes("odometers do not increase with entry dates")) {
-        text = "De kilometerstanden in Spritmonitor lopen niet logisch op met de datums. Alle schrijfacties blijven geblokkeerd tot de historie is gecontroleerd.";
+        text = "The odometer readings in Spritmonitor do not follow the dates in order. Writing stays blocked until the history is checked.";
       }
       target.append(element("div", "notice", text));
     });
@@ -179,9 +233,9 @@
     const target = el("summary");
     target.replaceChildren();
     [
-      ["eligible", counts.eligible, "Klaar voor controle"],
-      ["review", counts.review, "Handmatige controle"],
-      ["blocked", counts.blocked, "Niet beschikbaar"],
+      ["eligible", counts.eligible, "Ready to review"],
+      ["review", counts.review, "Needs review"],
+      ["blocked", counts.blocked, "Unavailable"],
     ].forEach(([kind, count, label]) => {
       const item = element("div", `summary-item summary-item--${kind}`);
       item.append(element("span", "summary-item__num", String(count)));
@@ -197,6 +251,140 @@
     target.append(metric);
   }
 
+  function priceAmount(candidate) {
+    return typeof candidate?.price === "number" && Number.isFinite(candidate.price)
+      ? candidate.price
+      : null;
+  }
+
+  function localizeExactPrice(value) {
+    const match = String(value).trim().match(/^([+-]?)(\d+)(?:\.(\d+))?$/);
+    if (!match) return "";
+    const [, sign, integer, fraction = ""] = match;
+    const groupedInteger = new Intl.NumberFormat(currentLocale(), { maximumFractionDigits: 0 }).format(BigInt(integer));
+    const decimalSeparator = new Intl.NumberFormat(currentLocale()).formatToParts(1.1).find((part) => part.type === "decimal")?.value || ".";
+    return `${sign}${groupedInteger}${fraction ? `${decimalSeparator}${fraction}` : ""}`;
+  }
+
+  function priceText(candidate) {
+    if (typeof candidate?.price_exact === "string" && candidate.price_exact.trim()) {
+      const exact = localizeExactPrice(candidate.price_exact);
+      if (exact) return exact;
+    }
+    const amount = priceAmount(candidate);
+    return amount === null
+      ? ""
+      : new Intl.NumberFormat(currentLocale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount);
+  }
+
+  function priceCurrency(candidate) {
+    return typeof candidate?.price_currency === "string" ? candidate.price_currency.trim() : "";
+  }
+
+  function currencyCode(candidate) {
+    const currency = priceCurrency(candidate).toUpperCase();
+    return /^[A-Z]{3}$/.test(currency) ? currency : "";
+  }
+
+  function formatPrice(candidate) {
+    const amount = priceText(candidate);
+    if (!amount) return "No total available";
+    const currency = priceCurrency(candidate);
+    if (candidate?.price_currency_verified === true && currencyCode(candidate)) {
+      return `${amount} ${currencyCode(candidate)}`;
+    }
+    if (currency) return `${amount} · ${currency} (unverified)`;
+    return `${amount} · currency unknown`;
+  }
+
+  function costNote(candidate, fallback) {
+    const note = typeof candidate?.cost_note === "string" ? candidate.cost_note.trim() : "";
+    return note ? translatedReason(note) : fallback;
+  }
+
+  function costPresentation(candidate) {
+    const amount = priceText(candidate);
+    const currency = currencyCode(candidate);
+    const verifiedCurrency = candidate?.price_currency_verified === true && Boolean(currency);
+    if (candidate?.cost_status === "ambiguous_zero") {
+      return {
+        kind: "ambiguous",
+        label: "Zero or unknown",
+        value: "Not a confirmed total",
+        note: "A reported zero may mean no cost or an unknown cost. Treat it as unknown: it is not reliable and cannot be confirmed as €0.",
+      };
+    }
+    if (candidate?.cost_status === "valid" && amount && verifiedCurrency) {
+      return {
+        kind: "total",
+        label: "Total charging cost",
+        value: formatPrice(candidate),
+        note: "",
+      };
+    }
+
+    if (candidate?.cost_status === "missing") {
+      return {
+        kind: "missing",
+        label: "Costs missing",
+        value: "No total available",
+        note: costNote(candidate, "The amount or currency is not available."),
+      };
+    }
+
+    if (candidate?.cost_status === "invalid") {
+      return {
+        kind: "invalid",
+        label: "Invalid cost data",
+        value: amount ? formatPrice(candidate) : "No total available",
+        note: costNote(candidate, "The reported cost data is not valid, so it cannot be treated as a total."),
+      };
+    }
+
+    if (candidate?.cost_status === "valid" && !verifiedCurrency && amount) {
+      return {
+        kind: "incomplete",
+        label: "Currency not verified",
+        value: formatPrice(candidate),
+        note: costNote(candidate, "The currency has not been verified, so this is not a reliable total."),
+      };
+    }
+
+    return {
+      kind: "incomplete",
+      label: amount ? "Known amount · not a total" : "Incomplete costs",
+      value: amount ? formatPrice(candidate) : "No total available",
+      note: costNote(candidate, amount
+        ? "Cost details are incomplete; this amount is not a total."
+        : "Cost details are incomplete, so no total is available."),
+    };
+  }
+
+  function hasCompleteCost(candidate) {
+    return candidate?.cost_status === "valid"
+      && candidate?.cost_status !== "ambiguous_zero"
+      && Boolean(priceText(candidate))
+      && candidate?.price_currency_verified === true
+      && Boolean(currencyCode(candidate));
+  }
+
+  function hasEnergyValue(candidate) {
+    const quantity = candidate?.quantity_kwh;
+    return quantity !== null
+      && quantity !== undefined
+      && quantity !== ""
+      && Number.isFinite(Number(quantity));
+  }
+
+  function renderCost(candidate) {
+    const cost = costPresentation(candidate);
+    const panel = element("div", `candidate-cost candidate-cost--${cost.kind}`);
+    panel.append(element("span", "candidate-cost__label", cost.label));
+    panel.append(element("strong", "candidate-cost__value", cost.value));
+    if (cost.note) panel.append(element("p", "candidate-cost__note", cost.note));
+    return panel;
+  }
+
   function renderTrailerPeriod(candidate) {
     const period = candidate.trailer_period;
     if (!period || typeof period !== "object") return null;
@@ -206,25 +394,25 @@
       && isValidDate(endDate)
       && period.start_exclusive < endDate;
     const hasTrailerDay = knownPeriod && period.trailer === true;
-    const status = !knownPeriod ? "Onbekend" : hasTrailerDay ? "Ja" : "Nee";
+    const status = !knownPeriod ? "Unknown" : hasTrailerDay ? "Yes" : "No";
     const kind = !knownPeriod ? "unknown" : hasTrailerDay ? "yes" : "no";
     const panel = element("div", `trailer-period trailer-period--${kind}`);
     const top = element("div", "trailer-period__top");
-    top.append(element("span", "trailer-period__label", "Aanhanger in dit traject"));
+    top.append(element("span", "trailer-period__label", "Trailer use in this period"));
     top.append(element("strong", "trailer-period__status", status));
     panel.append(top);
 
     const description = !knownPeriod
-      ? "Er is geen geldige eerdere Spritmonitor-registratie bekend om dit traject af te bakenen."
+      ? "There is no valid earlier Spritmonitor entry to define this period."
       : hasTrailerDay
-        ? "In deze periode is minstens één aanhangerdag toegevoegd."
-        : "Geen aanhangerdag gemeld; niet-gemelde dagen gelden als Nee.";
+        ? "At least one trailer day was recorded in this period."
+        : "No trailer days were recorded; unlisted days count as No.";
     panel.append(element("p", "trailer-period__copy", description));
 
     if (knownPeriod) {
-      panel.append(element("p", "trailer-period__range", `Periode: na ${dateLabel(period.start_exclusive)} t/m ${dateLabel(endDate)}.`));
+      panel.append(element("p", "trailer-period__range", `Period: after ${dateLabel(period.start_exclusive)} through ${dateLabel(endDate)}.`));
     }
-    const link = element("a", "trailer-period__link", "Aanhangerdagen beheren ↗");
+    const link = element("a", "trailer-period__link", "Manage trailer days ↗");
     link.href = "#trailer-title";
     panel.append(link);
     return panel;
@@ -236,18 +424,24 @@
     const details = [];
     const added = Array.isArray(growth.new_charge_ids) ? growth.new_charge_ids.length : 0;
     const removed = Array.isArray(growth.removed_charge_ids) ? growth.removed_charge_ids.length : 0;
-    if (added) details.push(`${added} nieuwe ${added === 1 ? "laadsessie" : "laadsessies"}`);
-    if (removed) details.push(`${removed} verdwenen ${removed === 1 ? "laadsessie" : "laadsessies"}`);
+    if (added) details.push(`${numberLabel(added)} new ${added === 1 ? "session" : "sessions"}`);
+    if (removed) details.push(`${numberLabel(removed)} removed ${removed === 1 ? "session" : "sessions"}`);
     if (growth.quantity_delta_kwh !== null && growth.quantity_delta_kwh !== undefined) {
       const delta = Number(growth.quantity_delta_kwh);
-      if (Number.isFinite(delta) && delta !== 0) details.push(`${delta > 0 ? "+" : ""}${numberLabel(delta, 3)} kWh verschil`);
+      if (Number.isFinite(delta) && delta !== 0) details.push(`${delta > 0 ? "+" : ""}${numberLabel(delta, 3)} kWh difference`);
     }
-    return element("div", "candidate-growth", `Sinds de eerdere schrijfpoging${details.length ? `: ${details.join(" · ")}` : " zijn de sessies gewijzigd"}. Controleer dit handmatig; opnieuw schrijven is niet veilig.`);
+    return element("div", "candidate-growth", `Since the previous write attempt${details.length ? `: ${details.join(" · ")}` : ", the session group has changed"}. Review these details manually; writing again is not safe.`);
   }
 
   function renderCandidate(candidate) {
-    const eligible = candidate.status === "eligible_for_explicit_write";
-    const blocked = candidate.status === "blocked";
+    const statusEligible = candidate.status === "eligible_for_explicit_write";
+    const costReady = hasCompleteCost(candidate);
+    const ambiguousZero = candidate.cost_status === "ambiguous_zero";
+    const energyReady = hasEnergyValue(candidate);
+    const eligible = statusEligible && costReady && energyReady;
+    const costBlocked = statusEligible && !costReady;
+    const energyBlocked = statusEligible && costReady && !energyReady;
+    const blocked = candidate.status === "blocked" || costBlocked || energyBlocked;
     const kind = eligible ? "eligible" : blocked ? "blocked" : "review";
     const card = element("article", `candidate-card candidate-card--${kind}`);
     const body = element("div", "candidate-card__body");
@@ -258,28 +452,29 @@
     if (ids.length) {
       const shownIds = ids.slice(0, 3).join(", ");
       const suffix = ids.length > 3 ? ` + ${ids.length - 3}` : "";
-      heading.append(element("p", "candidate-session", `${ids.length} ${ids.length === 1 ? "laadsessie" : "laadsessies"} · ID ${shownIds}${suffix}`));
+      heading.append(element("p", "candidate-session", `${numberLabel(ids.length)} ${ids.length === 1 ? "session" : "sessions"} · ID ${shownIds}${suffix}`));
     }
-    const badgeLabel = eligible ? "Klaar voor bevestiging" : blocked ? "Kan niet worden verwerkt" : "Controle nodig";
+    const badgeLabel = ambiguousZero ? "Zero or unknown" : costBlocked ? "Costs unclear" : energyBlocked ? "Energy unavailable" : eligible ? "Ready to confirm" : blocked ? "Cannot be processed" : "Needs review";
     const badge = element("span", `candidate-badge candidate-badge--${kind}`, badgeLabel);
     head.append(heading, badge);
     body.append(head);
 
     const metrics = element("dl", "candidate-metrics");
     const attributes = Array.isArray(candidate.attributes) && candidate.attributes.length
-      ? candidate.attributes.map((attribute) => attribute === "trailer" ? "Aanhanger" : (tireNames[attribute] || attribute)).join(" · ")
+      ? candidate.attributes.map((attribute) => attribute === "trailer" ? "Trailer" : (tireNames[attribute] || attribute)).join(" · ")
       : "—";
-    appendMetric(metrics, "Kilometerstand", candidate.odometer_km === undefined ? "—" : `${numberLabel(candidate.odometer_km)} km`);
-    appendMetric(metrics, "Afstand", candidate.trip_km === null || candidate.trip_km === undefined ? "—" : `${numberLabel(candidate.trip_km, 1)} km`);
-    appendMetric(metrics, "Geladen", candidate.quantity_kwh === undefined ? "—" : `${numberLabel(candidate.quantity_kwh, 3)} kWh`);
-    appendMetric(metrics, "Kenmerken", attributes, "metric--attributes");
+    appendMetric(metrics, "Odometer", candidate.odometer_km === undefined ? "—" : `${numberLabel(candidate.odometer_km)} km`);
+    appendMetric(metrics, "Distance", candidate.trip_km === null || candidate.trip_km === undefined ? "—" : `${numberLabel(candidate.trip_km, 1)} km`);
+    appendMetric(metrics, "Energy used (est.)", hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : "—");
+    appendMetric(metrics, "Details", attributes, "metric--attributes");
     body.append(metrics);
+    body.append(renderCost(candidate));
 
     if (candidate.status === "review_required") {
       body.append(element(
         "p",
         "candidate-distance-note",
-        "De getoonde afstand is voorlopig en berekend vanaf de laatste bestaande Spritmonitor-laadbeurt. Na het schrijven van een eerdere kandidaat wordt deze afstand opnieuw berekend zodra je de preview vernieuwt.",
+        "This distance is provisional and calculated from the latest Spritmonitor session. After an earlier entry is written, the distance is recalculated when you refresh the preview.",
       ));
     }
 
@@ -302,8 +497,8 @@
       const checkbox = document.createElement("input");
       checkbox.type = "checkbox";
       checkbox.addEventListener("change", updateWriteGates);
-      label.append(checkbox, element("span", "", "Ik heb deze gegevens gecontroleerd."));
-      const writeButton = element("button", "button button--write candidate-write", "Kandidaat bevestigen");
+      label.append(checkbox, element("span", "", "I have reviewed these details."));
+      const writeButton = element("button", "button button--write candidate-write", "Confirm entry");
       writeButton.type = "button";
       writeButton.dataset.candidateId = candidate.candidate_id;
       writeButton.disabled = true;
@@ -311,10 +506,16 @@
       writeButton.addEventListener("click", () => openConfirmation(candidate));
       actions.append(label, writeButton);
       body.append(actions);
-      const note = element("p", "write-gate-note", "Vul je token in om door te gaan.");
+      const note = element("p", "write-gate-note", "Enter your token to continue.");
       body.append(note);
+    } else if (costBlocked) {
+      body.append(element("p", "candidate-cost-block-note", ambiguousZero
+        ? "This may be a free charge or an unknown cost; it cannot be confirmed as €0."
+        : "Writing is disabled until the full amount and a verified currency are available."));
+    } else if (energyBlocked) {
+      body.append(element("p", "candidate-cost-block-note", "Writing is disabled because TeslaMate energy is unavailable for this incomplete session group."));
     } else if (candidate.write_status?.status) {
-      body.append(element("p", "candidate-session", `Schrijfpoging: ${candidate.write_status.status}.`));
+      body.append(element("p", "candidate-session", `Write attempt: ${candidate.write_status.status}.`));
     }
 
     card.append(body);
@@ -335,13 +536,13 @@
     if (!ordered.length) {
       const empty = element("div", "empty-state");
       empty.append(element("span", "empty-state__mark", "✓"));
-      empty.append(element("strong", "", "Geen nieuwe laadbeurten gevonden"));
-      empty.append(element("span", "", "Er zijn op dit moment geen kandidaten om te beoordelen."));
+      empty.append(element("strong", "", "No new sessions found"));
+      empty.append(element("span", "", "There are no entries to review right now."));
       list.append(empty);
     } else {
       ordered.forEach((candidate) => list.append(renderCandidate(candidate)));
     }
-    el("preview-status").textContent = `Bijgewerkt om ${new Intl.DateTimeFormat("nl-NL", { hour: "2-digit", minute: "2-digit" }).format(new Date())}`;
+    el("preview-status").textContent = `Updated at ${new Intl.DateTimeFormat(currentLocale(), { hour: "2-digit", minute: "2-digit" }).format(new Date())}`;
     updateWriteGates();
   }
 
@@ -349,7 +550,7 @@
     const status = el("preview-status");
     const list = el("candidate-list");
     if (showLoading) {
-      status.textContent = "Preview ophalen…";
+      status.textContent = "Loading preview…";
       el("refresh-preview").classList.add("is-loading");
       el("refresh-preview").disabled = true;
     }
@@ -357,11 +558,11 @@
       const payload = await request("/api/v1/preview");
       renderPreview(payload);
     } catch (error) {
-      status.textContent = "Preview kon niet worden geladen";
+      status.textContent = "Could not load preview";
       list.replaceChildren();
-      const warning = element("div", "notice notice--error", humanApiError(error, "De preview ophalen"));
+      const warning = element("div", "notice notice--error", humanApiError(error, "Loading the preview"));
       list.append(warning);
-      if (showLoading) setAppMessage(humanApiError(error, "De preview ophalen"), "error");
+      if (showLoading) setAppMessage(humanApiError(error, "Loading the preview"), "error");
     } finally {
       el("refresh-preview").classList.remove("is-loading");
       el("refresh-preview").disabled = false;
@@ -376,18 +577,18 @@
       history.replaceChildren();
       el("tyre-count").textContent = String(state.tyres.length).padStart(2, "0");
       if (!state.tyres.length) {
-        history.append(element("p", "list-placeholder", "Nog geen bandtype ingesteld."));
+        history.append(element("p", "list-placeholder", "No tyre types set yet."));
       } else {
         state.tyres.forEach((row) => {
           const item = element("div", "history-row");
           item.append(element("time", "", dateLabel(row.effective_date)));
-          item.append(element("span", "", tireNames[row.tire_type] || "Onbekend bandtype"));
+          item.append(element("span", "", tireNames[row.tire_type] || "Unknown tyre type"));
           history.append(item);
         });
       }
     } catch (error) {
       el("tyre-count").textContent = "!";
-      showError(history, humanApiError(error, "Bandtypes ophalen"));
+      showError(history, humanApiError(error, "Loading tyre types"));
     }
   }
 
@@ -404,16 +605,16 @@
       list.replaceChildren();
       el("trailer-count").textContent = String(state.trailerDays.length).padStart(2, "0");
       if (!state.trailerDays.length) {
-        list.append(element("p", "list-placeholder", "Nog geen aanhangerdagen toegevoegd. Alle niet-gemelde dagen gelden als Nee."));
+        list.append(element("p", "list-placeholder", "No trailer days added yet. Unlisted days count as No."));
       } else {
         state.trailerDays.forEach((day) => {
           const row = element("div", "trailer-row");
           row.append(element("time", "", dateLabel(day.date)));
-          row.append(element("span", "trailer-day-status trailer-day-status--yes", "Aanhanger gebruikt"));
-          const remove = element("button", "remove-day", "Verwijder");
+          row.append(element("span", "trailer-day-status trailer-day-status--yes", "Trailer used"));
+          const remove = element("button", "remove-day", "Remove");
           remove.type = "button";
-          remove.setAttribute("aria-label", `Aanhangerdag ${dateLabel(day.date)} verwijderen; daarna geldt Nee`);
-          remove.title = "Verwijderen betekent dat deze dag als Nee geldt";
+          remove.setAttribute("aria-label", `Remove trailer day ${dateLabel(day.date)}; it will count as No`);
+          remove.title = "Removing this day means it counts as No";
           remove.addEventListener("click", () => removeTrailerDay(day.date));
           row.append(remove);
           list.append(row);
@@ -421,7 +622,7 @@
       }
     } catch (error) {
       el("trailer-count").textContent = "!";
-      showError(list, humanApiError(error, "Aanhangerstatussen ophalen"));
+      showError(list, humanApiError(error, "Loading trailer days"));
     }
   }
 
@@ -433,7 +634,7 @@
   function setFormBusy(form, busy) {
     form.dataset.busy = String(busy);
     const button = form.querySelector("button[type='submit']");
-    if (button) button.disabled = busy || !state.token;
+    if (button) button.disabled = busy || !state.uiConfigResolved || !(state.proxyManagedAuth || state.token);
   }
 
   async function saveTyre(event) {
@@ -449,9 +650,9 @@
         body: JSON.stringify({ effective_date: effectiveDate, tire_type: tireType }),
       });
       form.reset();
-      await refreshAfterSetting(`${tireNames[tireType] || "Bandtype"} opgeslagen vanaf ${dateLabel(effectiveDate)}.`);
+      await refreshAfterSetting(`${tireNames[tireType] || "Tyre type"} saved from ${dateLabel(effectiveDate)}.`);
     } catch (error) {
-      setAppMessage(humanApiError(error, "Bandtype opslaan"), "error");
+      setAppMessage(humanApiError(error, "Saving tyre type"), "error");
     } finally {
       setFormBusy(form, false);
     }
@@ -469,28 +670,40 @@
         body: JSON.stringify({ date: day, trailer: true }),
       });
       form.reset();
-      await refreshAfterSetting(`Aanhangerdag ${dateLabel(day)} toegevoegd.`);
+      await refreshAfterSetting(`Trailer day ${dateLabel(day)} added.`);
     } catch (error) {
-      setAppMessage(humanApiError(error, "Aanhangerstatus opslaan"), "error");
+      setAppMessage(humanApiError(error, "Saving trailer day"), "error");
     } finally {
       setFormBusy(form, false);
     }
   }
 
   async function removeTrailerDay(day) {
-    if (!window.confirm(`Aanhangerdag ${dateLabel(day)} verwijderen? Daarna geldt deze dag als Nee.`)) return;
+    if (!window.confirm(`Remove trailer day ${dateLabel(day)}? It will then count as No.`)) return;
     try {
       await request(`/api/v1/trailer-days/${encodeURIComponent(day)}`, { method: "DELETE" });
-      await refreshAfterSetting(`Aanhangerdag ${dateLabel(day)} verwijderd. Deze dag geldt nu als Nee.`);
+      await refreshAfterSetting(`Trailer day ${dateLabel(day)} removed. It now counts as No.`);
     } catch (error) {
-      setAppMessage(humanApiError(error, "Aanhanger-dag verwijderen"), "error");
+      setAppMessage(humanApiError(error, "Removing trailer day"), "error");
     }
   }
 
   function openConfirmation(candidate) {
-    if (!state.token) {
-      setAppMessage("Vul eerst je lokale API-token in. Het token wordt niet bewaard.", "error");
+    if (!state.uiConfigResolved) {
+      setAppMessage("Access settings are still being checked. Try again in a moment.", "info");
+      return;
+    }
+    if (!state.proxyManagedAuth && !state.token) {
+      setAppMessage("Enter your API token first. It is never stored.", "error");
       tokenInput.focus();
+      return;
+    }
+    if (!hasCompleteCost(candidate)) {
+      setAppMessage("Writing is blocked because the full amount and verified currency are not available.", "error");
+      return;
+    }
+    if (!hasEnergyValue(candidate)) {
+      setAppMessage("Writing is blocked because TeslaMate energy is unavailable for this incomplete session group.", "error");
       return;
     }
     state.selectedCandidate = candidate;
@@ -498,10 +711,11 @@
     const summary = el("dialog-summary");
     summary.replaceChildren();
     const fields = [
-      ["Datum", dateLabel(candidate.date)],
-      ["Kilometerstand", `${numberLabel(candidate.odometer_km)} km`],
-      ["Afstand", candidate.trip_km === null || candidate.trip_km === undefined ? "—" : `${numberLabel(candidate.trip_km, 1)} km`],
-      ["Geladen", `${numberLabel(candidate.quantity_kwh, 3)} kWh`],
+      ["Date", dateLabel(candidate.date)],
+      ["Odometer", `${numberLabel(candidate.odometer_km)} km`],
+      ["Distance", candidate.trip_km === null || candidate.trip_km === undefined ? "—" : `${numberLabel(candidate.trip_km, 1)} km`],
+      ["Energy used (est.)", hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : "—"],
+      ["Total charging cost", costPresentation(candidate).value],
     ];
     fields.forEach(([label, value]) => {
       const item = element("div", "dialog-summary-item");
@@ -516,9 +730,9 @@
   async function writeCandidate(event) {
     event.preventDefault();
     const candidate = state.selectedCandidate;
-    if (!candidate || !state.token || !confirmCheck.checked || state.writing) return;
+    if (!candidate || !state.uiConfigResolved || (!state.proxyManagedAuth && !state.token) || !hasCompleteCost(candidate) || !hasEnergyValue(candidate) || !confirmCheck.checked || state.writing) return;
     state.writing = true;
-    dialogSubmit.replaceChildren(document.createTextNode("Bezig met schrijven…"));
+    dialogSubmit.replaceChildren(document.createTextNode("Writing…"));
     updateWriteGates();
     try {
       const result = await request("/api/v1/write", {
@@ -529,19 +743,19 @@
       const succeeded = result?.status === "succeeded";
       setAppMessage(
         succeeded
-          ? "De laadbeurt is aan Spritmonitor toegevoegd. De preview wordt bijgewerkt."
-          : "De schrijfopdracht is verzonden. Controleer de status voordat je verdere wijzigingen doet.",
+          ? "The session was added to Spritmonitor. The preview is being refreshed."
+          : "The write request was sent. Check its status before making further changes.",
         succeeded ? "success" : "info",
       );
       await loadPreview();
     } catch (error) {
       confirmDialog.close();
-      setAppMessage(`${humanApiError(error, "Schrijven naar Spritmonitor")} Schrijf deze kandidaat niet opnieuw; controleer eerst Spritmonitor en vernieuw de preview.`, "error");
+      setAppMessage(`${humanApiError(error, "Writing to Spritmonitor")} Do not write this entry again; check Spritmonitor and refresh the preview first.`, "error");
       await loadPreview();
     } finally {
       state.writing = false;
       state.selectedCandidate = null;
-      dialogSubmit.replaceChildren(document.createTextNode("Bevestig en schrijf "));
+      dialogSubmit.replaceChildren(document.createTextNode("Confirm and write "));
       dialogSubmit.append(element("span", "", "↗"));
       confirmCheck.checked = false;
       updateWriteGates();
@@ -557,8 +771,8 @@
     const button = event.currentTarget;
     const visible = tokenInput.type === "password";
     tokenInput.type = visible ? "text" : "password";
-    button.textContent = visible ? "Verberg" : "Toon";
-    button.setAttribute("aria-label", visible ? "Token verbergen" : "Token zichtbaar maken");
+    button.textContent = visible ? "Hide" : "Show";
+    button.setAttribute("aria-label", visible ? "Hide token" : "Show token");
     button.setAttribute("aria-pressed", String(visible));
   });
 
@@ -580,5 +794,5 @@
   });
 
   updateTokenUi();
-  Promise.all([loadPreview(), loadTyres(), loadTrailerDays()]);
+  Promise.all([loadUiConfig(), loadPreview(), loadTyres(), loadTrailerDays()]);
 })();

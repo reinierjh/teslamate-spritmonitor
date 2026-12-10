@@ -1,30 +1,34 @@
 # TeslaMate–Spritmonitor
 
-Experimentele, zelfstandige Docker-dienst voor het vergelijken van TeslaMateApi-laadsessies met Spritmonitor. De webpagina groepeert sessies met dezelfde afgeronde kilometerstand en telt de aan de accu toegevoegde energie op.
+An experimental, self-hosted Docker service for comparing TeslaMateApi charging sessions with Spritmonitor. Sessions at the same rounded odometer are grouped. MultiTankcard is not required or included in this version.
 
-**Status: preview, niet getest met een echte Spritmonitor-account of Docker.** Controleer resultaten zorgvuldig voordat je iets schrijft. Dit is geen Home Assistant-add-on en heeft geen automatische achtergrondimport: iedere toegestane laadbeurt moet afzonderlijk worden bevestigd.
+**Preview software:** verify results before writing. There is no automatic background import; each eligible entry requires confirmation. Existing Spritmonitor entries are not modified.
 
-## Veiligheid en beperkingen
+## Safety and limitations
 
-- De laatste bestaande Spritmonitor-registratie en mogelijke duplicaten worden niet automatisch aangepast. Controleer deze handmatig; een later toegevoegde sessie bij dezelfde kilometerstand vereist eveneens handmatige controle.
-- Registreer alleen dagen waarop met een aanhanger is gereden; niet-gemelde dagen gelden als nee. Registreer ook het bandtype met ingangsdatum. Onvolledige of onzekere gegevens blokkeren schrijven.
-- Kosten worden niet overgenomen. Energie is `charge_energy_added` (accu), niet noodzakelijk de energie gemeten door de laadpaal. Meerdere dagen of andere twijfelgevallen kunnen handmatige afhandeling vereisen.
-- Een onzekere schrijfpoging wordt vergrendeld tegen opnieuw proberen. Controleer Spritmonitor zelf; een foutmelding betekent niet altijd dat er niets is opgeslagen.
-- De lokale SQLite-database bevat gebruiksgegevens en een schrijflogboek. Maak hiervan een veilige back-up; verwijderen kan duplicaatbeveiliging aantasten. Verplaats of publiceer geen `.env` of database.
-- De webinterface en leesroutes hebben geen eigen toegangsbeveiliging. Compose bindt daarom uitsluitend aan localhost en valideert de Host-header. Gebruik een SSH-tunnel of een goed beveiligde HTTPS-reverse-proxy met authenticatie; stel de dienst niet direct bloot aan het netwerk of internet. Ook het lokale beheertoken beschermt alleen wijzigingen, niet de leesroutes. Stel bij een proxy `SYNC_ALLOWED_HOSTS` expliciet in op de gebruikte hostnaam.
-- TeslaMateApi is een externe integratie; wijzigingen in de API kunnen de koppeling breken. Controleer resultaten na updates.
+- TeslaMate costs are summed only when every session in a group has a known positive cost. TeslaMateApi reports both missing and zero costs as zero, so a zero amount requires manual review. Missing costs and unverified currencies prevent writing. The source currency must be configured explicitly; the Spritmonitor currency ID is verified against its API. Cost is sent as a total, not a unit price.
+- The service uses the TeslaMateApi `charge_energy_used` response, an estimated charging-side value, not necessarily a direct charging-station meter reading. TeslaMateApi may itself fall back to `charge_energy_added`; the raw source cannot be verified from this response. The service adds no further fallback. Missing values and groups containing multiple sessions require manual review.
+- The last existing Spritmonitor entry and potential duplicates require manual review. Later changes to a previously written same-odometer group are not automatically applied.
+- Record only days on which a trailer was used; unreported days default to no trailer. Record tyre types with their effective dates. Historical assumptions must be checked by the user.
+- An uncertain write is locked against retries. A failed response does not prove that nothing was saved: inspect Spritmonitor before taking further action.
+- The SQLite database contains user data and the write journal. Back it up securely. Deleting it can undermine duplicate protection. Never publish `.env` files or databases.
+- The interface and read routes have no built-in login. Compose binds to localhost and validates the Host header. Use an SSH tunnel or a properly secured HTTPS reverse proxy with authentication; do not expose the service directly. The API token protects mutations, not reads.
+- `UI_PROXY_MANAGED_AUTH=true` is a **UI-only setting**, not authentication. Enable it only when a trusted proxy authenticates every request and overwrites `X-Sync-API-Token` with the server-side token. The backend still requires the token. The default is `false`.
+- TeslaMateApi is a third-party integration; API changes may break this service.
 
-## Installatie
+## Installation
 
-Vereist: Docker Compose, een bereikbare [TeslaMateApi](https://github.com/tobiasehlert/teslamateapi), een [Spritmonitor-applicatietoken](https://spritmonitor.de/en/request_apptoken.html) en persoonlijk toegangstoken. Deel tokens nooit in issues of chat.
+Requirements: Docker Compose, a reachable [TeslaMateApi](https://github.com/tobiasehlert/teslamateapi), a [Spritmonitor application token](https://spritmonitor.de/en/request_apptoken.html), and a personal bearer token. Never share tokens in issues or chat.
 
-1. Kopieer `.env.example` naar `.env`, beperk de leesrechten (`chmod 600 .env`) en vul je eigen gegevens in. Genereer een lokaal beheertoken met `openssl rand -hex 32`. De auto-, tank- en brandstofsoort-ID's zijn via de betreffende API's op te vragen; controleer ze voordat je schrijft. Stel de lokale tijdzone in, bijvoorbeeld `Europe/Amsterdam`.
-2. Start met `docker compose up -d --build`. De service gebruikt een persistent Docker-volume `sync-data`.
-3. Open de lokale poort op de Docker-host, bijvoorbeeld via een SSH-tunnel vanaf je eigen computer: `ssh -L 8079:127.0.0.1:8079 <gebruiker>@<docker-host>`. Ga vervolgens naar `http://127.0.0.1:8079/` op je eigen computer. Pas de poort aan als je `SYNC_PORT` wijzigt.
-4. Vul het lokale beheertoken in de pagina in, registreer bandtype en aanhangerdagen en controleer het overzicht. Schrijf uitsluitend na verificatie van de gegevens en van bestaande Spritmonitor-invoer.
+1. Copy `.env.example` to `.env`, run `chmod 600 .env`, and enter your own settings. Generate a local API token with `openssl rand -hex 32`. Obtain vehicle, tank, fuel-sort and currency IDs from the respective APIs. Set `TESLAMATE_COST_CURRENCY` and `SPRITMONITOR_CURRENCY_ID` only after verifying the source currency and its Spritmonitor ID; ID `0` is valid. Set the appropriate local time zone.
+2. Run `docker compose up -d --build`. The persistent `sync-data` volume stores the application database.
+3. Access the local port through an SSH tunnel or a secured HTTPS proxy. For example, from a client with SSH access: `ssh -L 8079:127.0.0.1:8079 <user>@<docker-host>`, then open `http://127.0.0.1:8079/`. Adjust the port if `SYNC_PORT` differs.
+4. Enter the local API token in the interface unless a correctly configured trusted proxy supplies it. Record tyre changes and trailer days, then review candidates. Confirm a write only after checking the source data and existing Spritmonitor entries.
 
-Home Assistant kan eventueel een link naar een afgeschermde HTTPS-proxy tonen; dat is niet vooraf ingesteld. De toepassing bevat zelf geen TLS of gebruikerslogin.
+For proxy access, configure `SYNC_ALLOWED_HOSTS` for the upstream Host header. Proxy authentication, TLS, firewall rules, token injection and certificate trust must be configured separately; this application does not provide them. Never expose the backend directly to the internet.
 
-## Ontwikkeling en SBOM
+For example, a Caddy `reverse_proxy` behind authentication on **every route** can use `header_up X-Sync-API-Token {$SYNC_API_TOKEN}` to overwrite any client-supplied header with a server-side environment variable. Supply that variable securely to Caddy, set the same token for the backend, and only then enable `UI_PROXY_MANAGED_AUTH=true`. Do not commit either environment file. Verify that unauthenticated requests are rejected and that direct backend access is restricted to localhost before relying on this mode.
 
-`requirements.txt` is een gehashte Python 3.12-lock. Tests: `python -m pip install -r requirements-dev.txt` en `python -m pytest -q`. `sbom.cdx.json` is een reproduceerbare CycloneDX 1.6-SBOM van de Python-applicatieafhankelijkheden; genereer opnieuw met `scripts/generate_sbom.sh`. De basisimage is vermeld, maar OS-pakketten, Python-stdlib en vooraf geïnstalleerde tools staan niet in deze SBOM. Maak voor een volledige inventaris een aanvullende scan van de daadwerkelijk gebouwde image.
+## Development and SBOM
+
+`requirements.txt` is a hashed Python 3.12 lock. Run `python -m pip install -r requirements-dev.txt` and `python -m pytest -q`. `sbom.cdx.json` is a reproducible CycloneDX 1.6 SBOM for Python application dependencies; regenerate it with `scripts/generate_sbom.sh`. It identifies the base image but excludes OS packages, the Python standard library and preinstalled tools. Scan the built image separately for a complete inventory.

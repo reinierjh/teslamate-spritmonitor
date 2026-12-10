@@ -1,4 +1,5 @@
 from datetime import date
+from dataclasses import replace
 import sqlite3
 import secrets
 
@@ -14,15 +15,21 @@ def settings(tmp_path):
     return Settings(
         teslamate_url="http://teslamate", teslamate_car_id=1,
         sm_url="https://spritmonitor", sm_vehicle_id=2, sm_tank_id=3,
-        sm_fuelsort_id=19, sm_bearer_token="not-a-real-token", sm_application_id="not-a-real-app-id",
+        sm_fuelsort_id=19, sm_currency_id=0, teslamate_cost_currency="EUR",
+        sm_bearer_token="not-a-real-token", sm_application_id="not-a-real-app-id",
         sync_api_token=secrets.token_urlsafe(32), timezone="UTC",
         database_path=str(tmp_path / "sync.sqlite3"),
     )
 
 
-def charge(identifier, start, odo, energy, end="2026-05-01T11:00:00+02:00"):
+DEFAULT_USED_ENERGY = object()
+
+
+def charge(identifier, start, odo, energy, end="2026-05-01T11:00:00+02:00", cost="10.00",
+           energy_used=DEFAULT_USED_ENERGY):
     return {"charge_id": identifier, "start_date": start, "end_date": end,
-            "odometer": odo, "charge_energy_added": energy}
+            "odometer": odo, "charge_energy_added": energy,
+            "charge_energy_used": energy if energy_used is DEFAULT_USED_ENERGY else energy_used, "cost": cost}
 
 
 def test_groups_same_kilometer_and_sums_kwh(tmp_path):
@@ -32,7 +39,109 @@ def test_groups_same_kilometer_and_sums_kwh(tmp_path):
     assert len(result) == 1
     assert result[0]["odometer_km"] == 50000
     assert result[0]["quantity_kwh"] == 12.5
+    assert result[0]["energy_used_status"] == "valid"
     assert result[0]["charge_ids"] == ["10", "11"]
+
+
+def test_grouped_quantity_uses_charge_energy_used_only():
+    rows = [charge(10, "2026-05-01T09:00:00+02:00", 50000, 99, energy_used="8.125"),
+            charge(11, "2026-05-01T10:00:00+02:00", 50000, 88, energy_used="4.375")]
+    item = make_groups(rows, "UTC")[0]
+    assert item["quantity_kwh"] == 12.5
+    assert item["multi_session_group"] is True
+    assert item["energy_used_status"] == "valid"
+
+
+@pytest.mark.parametrize(
+    ("values", "status"),
+    [([None], "missing"), (["invalid"], "invalid"), ([0], "invalid"), (["0"], "invalid"), ([-1], "invalid")],
+)
+def test_missing_invalid_or_nonpositive_used_energy_has_no_group_sum(values, status):
+    rows = [charge(i + 1, f"2026-05-01T{i + 9:02d}:00:00+02:00", 50000, 42,
+                   energy_used=value) for i, value in enumerate(values)]
+    item = make_groups(rows, "UTC")[0]
+    assert item["energy_used_status"] == status
+    assert item["quantity_kwh"] is None
+
+
+def test_incomplete_used_energy_does_not_emit_partial_sum_for_group():
+    rows = [charge(1, "2026-05-01T09:00:00+02:00", 50000, 30, energy_used="12.5"),
+            charge(2, "2026-05-01T10:00:00+02:00", 50000, 40, energy_used=None)]
+    item = make_groups(rows, "UTC")[0]
+    assert item["energy_used_status"] == "missing"
+    assert item["quantity_kwh"] is None
+    assert item["energy_used_missing_charge_ids"] == ["2"]
+
+
+def test_missing_used_energy_never_falls_back_to_charge_energy_added_and_blocks_write(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 25, energy_used=None)])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+
+    item = sync.preview()["items"][0]
+
+    assert item["quantity_kwh"] is None
+    assert item["energy_used_status"] == "missing"
+    assert item["status"] == "review_required"
+    with pytest.raises(UnsafeWrite, match="charge_energy_used"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes == []
+
+
+def test_multi_session_groups_are_review_only_and_warn_of_possible_overlap(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 30, energy_used=11),
+        charge(2, "2026-05-01T10:00:00+02:00", 50000, 40, energy_used=12),
+    ])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+
+    preview = sync.preview()
+    item = preview["items"][0]
+
+    assert item["quantity_kwh"] == 23
+    assert item["multi_session_group"] is True
+    assert item["status"] == "review_required"
+    assert "overlap/double counting cannot be excluded" in " ".join(item["reasons"])
+    assert any("overlap or double counting cannot be excluded" in warning for warning in preview["warnings"])
+    assert preview["energy_contract"]["source_field"] == "charge_energy_used"
+    assert "not a physical measurement" in preview["energy_contract"]["source_description"]
+    with pytest.raises(UnsafeWrite, match="multiple TeslaMate sessions"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes == []
+
+
+def test_same_kilometer_group_sums_all_costs_exactly_with_decimal():
+    rows = [charge(10, "2026-05-01T09:00:00+02:00", 50000.2, 8.125),
+            charge(11, "2026-05-01T10:00:00+02:00", 50000.4, 4.375)]
+    rows[0]["cost"], rows[1]["cost"] = "0.10", "0.20"
+    item = make_groups(rows, "UTC")[0]
+    assert item["price_exact"] == "0.30"
+    assert item["price"] == 0.3
+    assert item["cost_status"] == "valid"
+
+
+@pytest.mark.parametrize(
+    ("costs", "expected_status"),
+    [([None], "missing"), (["1.25", None], "incomplete"), (["1.25", "not-a-cost"], "invalid"),
+     (["-0.01"], "invalid"), ([0], "ambiguous_zero")],
+)
+def test_missing_or_invalid_group_costs_never_produce_partial_sums(costs, expected_status):
+    rows = [charge(i + 1, f"2026-05-01T{i + 9:02d}:00:00+02:00", 50000, 5) for i in range(len(costs))]
+    for row, cost in zip(rows, costs):
+        row["cost"] = cost
+    item = make_groups(rows, "UTC")[0]
+    assert item["cost_status"] == expected_status
+    assert item["price"] is None
+    assert item["price_exact"] is None
 
 
 def test_latest_spritmonitor_boundary_and_unknown_tire_are_review_only(tmp_path):
@@ -66,13 +175,19 @@ class FakeTeslaMate:
 
 
 class FakeSpritmonitor:
-    def __init__(self, fuelings=None, fail=False):
+    def __init__(self, fuelings=None, fail=False, currencies=None):
         self._fuelings = fuelings or []
         self.fail = fail
+        self._currencies = currencies if currencies is not None else [
+            {"id": 0, "name": "EUR"}, {"id": 1, "name": "USD"}
+        ]
         self.writes = []
 
     def fuelings(self):
         return self._fuelings
+
+    def currencies(self):
+        return self._currencies
 
     def add_fueling(self, values):
         self.writes.append(values.copy())
@@ -104,22 +219,129 @@ def test_write_requires_explicit_confirmation_and_locks_uncertain_attempt(tmp_pa
     assert len(sm.writes) == 1
 
 
-def test_preview_never_sends_price_and_add_uses_kwh_fields(tmp_path):
+def test_preview_cost_is_sent_as_total_price_with_explicit_currency_and_kwh_fields(tmp_path):
     cfg = settings(tmp_path)
     store = StateStore(cfg.database_path)
     store.set_tire(date(2026, 1, 1), "allyeartires")
     store.set_trailer_day(date(2026, 5, 1), False)
     sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
-    sync = Synchronizer(cfg, store, FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)]), sm)
+    sync = Synchronizer(cfg, store, FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 99, energy_used="8.25")
+    ]), sm)
     item = sync.preview()["items"][0]
-    assert item["price"] is None
+    assert item["price"] == 10.0
+    assert item["price_exact"] == "10.00"
+    assert item["price_currency_verified"] is True
+    assert item["quantity_kwh"] == 8.25
     result = sync.write(item["candidate_id"], item["write_fingerprint"], True)
     assert result["status"] == "succeeded"
     sent = sm.writes[0]
     assert sent["quantityunitid"] == 5
-    assert sent["quantity"] == 10.0
+    assert sent["quantity"] == 8.25
     assert sent["type"] == "notfull"
-    assert "price" not in sent
+    assert sent["price"] == "10.00"
+    assert sent["pricetype"] == 0
+    assert sent["currencyid"] == 0
+
+
+def test_ambiguous_zero_cost_blocks_write_without_claiming_free_or_missing(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10, cost="0.00")])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    preview = sync.preview()
+    item = preview["items"][0]
+    assert item["cost_status"] == "ambiguous_zero"
+    assert item["cost_ambiguous_zero_charge_ids"] == ["1"]
+    assert item["price"] is None
+    assert item["price_exact"] is None
+    assert item["status"] == "review_required"
+    assert "free charge and missing cost" in " ".join(item["reasons"])
+    assert "COALESCE(cost,0)" in " ".join(preview["warnings"])
+    assert preview["cost_contract"]["zero_policy"].startswith("ambiguous_zero")
+    with pytest.raises(UnsafeWrite, match="ambiguous_zero"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes == []
+
+
+def test_zero_in_multi_session_cost_group_omits_entire_partial_total():
+    rows = [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10, cost="1.25"),
+            charge(2, "2026-05-01T10:00:00+02:00", 50000, 10, cost="0")]
+    item = make_groups(rows, "UTC")[0]
+    assert item["cost_status"] == "ambiguous_zero"
+    assert item["cost_ambiguous_zero_charge_ids"] == ["2"]
+    assert item["price"] is None
+    assert item["price_exact"] is None
+    assert "COALESCE(cost,0)" in item["cost_note"]
+
+
+@pytest.mark.parametrize("cost", [None, "not-a-number", "-1"])
+def test_incomplete_or_invalid_cost_blocks_explicit_write_but_remains_previewable(tmp_path, cost):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10, cost=cost)])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+    assert item["status"] == "review_required"
+    assert item["price"] is None
+    assert item["cost_status"] in {"missing", "invalid"}
+    with pytest.raises(UnsafeWrite, match="TeslaMate charge cost"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes == []
+
+
+def test_missing_currency_configuration_blocks_write_without_assuming_an_id(tmp_path):
+    cfg = replace(settings(tmp_path), sm_currency_id=None)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)]), sm)
+    preview = sync.preview()
+    item = preview["items"][0]
+    assert preview["cost_contract"]["currency_id"] is None
+    assert item["price_currency_verified"] is False
+    assert item["status"] == "review_required"
+    with pytest.raises(SyncError, match="SPRITMONITOR_CURRENCY_ID"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes == []
+
+
+def test_currency_id_is_verified_against_official_currency_list(tmp_path):
+    cfg = replace(settings(tmp_path), sm_currency_id=17)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}],
+                         currencies=[{"id": 17, "name": "USD"}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)]), sm)
+    item = sync.preview()["items"][0]
+    assert item["status"] == "review_required"
+    assert "does not match" in " ".join(item["reasons"])
+    with pytest.raises(UnsafeWrite, match="does not match"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes == []
+
+
+def test_currency_verification_accepts_eur_name_alias_from_currency_schema(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}],
+                         currencies=[{"id": 0, "name": "Euro"}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)]), sm)
+
+    item = sync.preview()["items"][0]
+
+    assert item["price_currency_verified"] is True
+    assert item["status"] == "eligible_for_explicit_write"
 
 
 def test_next_candidate_becomes_writable_after_success_and_refreshed_history(tmp_path):
@@ -307,7 +529,7 @@ def test_write_rejects_changed_preview_content_without_network_write(tmp_path):
     confirmed = sync.preview()["items"][0]
 
     # Stable odometer identity is retained, but the confirmed group contents changed.
-    tm.rows[0]["charge_energy_added"] = 11
+    tm.rows[0]["charge_energy_used"] = 11
     changed = sync.preview()["items"][0]
     assert changed["candidate_id"] == confirmed["candidate_id"]
     assert changed["write_fingerprint"] != confirmed["write_fingerprint"]
@@ -315,6 +537,64 @@ def test_write_rejects_changed_preview_content_without_network_write(tmp_path):
         sync.write(confirmed["candidate_id"], confirmed["write_fingerprint"], True)
     assert sm.writes == []
     assert store.write_status(confirmed["candidate_id"]) is None
+
+
+def test_write_fingerprint_changes_when_cost_changes(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10, cost="1.20")])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    confirmed = sync.preview()["items"][0]
+    tm.rows[0]["cost"] = "1.21"
+    changed = sync.preview()["items"][0]
+    assert changed["candidate_id"] == confirmed["candidate_id"]
+    assert changed["price_exact"] == "1.21"
+    assert changed["write_fingerprint"] != confirmed["write_fingerprint"]
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(confirmed["candidate_id"], confirmed["write_fingerprint"], True)
+    assert sm.writes == []
+    assert store.write_status(confirmed["candidate_id"]) is None
+
+
+def test_write_fingerprint_binds_each_exact_session_cost_even_when_total_is_unchanged(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 5, cost="1.00"),
+        charge(2, "2026-05-01T10:00:00+02:00", 50000, 5, cost="2.00"),
+    ])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    confirmed = sync.preview()["items"][0]
+    tm.rows[0]["cost"], tm.rows[1]["cost"] = "1.50", "1.50"
+    changed = sync.preview()["items"][0]
+    assert changed["price_exact"] == confirmed["price_exact"] == "3.00"
+    assert changed["write_fingerprint"] != confirmed["write_fingerprint"]
+    assert sm.writes == []
+
+
+def test_write_fingerprint_binds_each_exact_used_energy_even_when_total_is_unchanged(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 30, energy_used="11.00"),
+        charge(2, "2026-05-01T10:00:00+02:00", 50000, 40, energy_used="12.00"),
+    ])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    confirmed = sync.preview()["items"][0]
+    tm.rows[0]["charge_energy_used"], tm.rows[1]["charge_energy_used"] = "11.50", "11.50"
+    changed = sync.preview()["items"][0]
+    assert changed["quantity_kwh"] == confirmed["quantity_kwh"] == 23
+    assert changed["write_fingerprint"] != confirmed["write_fingerprint"]
+    assert sm.writes == []
 
 
 def test_write_requires_client_supplied_preview_fingerprint(tmp_path):
@@ -370,18 +650,27 @@ def test_spritmonitor_documented_response_paging_and_write_contract():
     assert session.calls[0][1]["headers"]["APPLICATION-ID"] == "not-a-real-app-id"
     assert all(call[1]["allow_redirects"] is False for call in session.calls)
 
+    currency_session = RecordingSession(lambda _url, _kwargs: [{"id": 0, "name": "EUR"}])
+    currency_api = SpritmonitorApi("https://api.spritmonitor.de/v1", 7, "token", "app", currency_session)
+    assert currency_api.currencies() == [{"id": 0, "name": "EUR"}]
+    assert currency_session.calls[0][0].endswith("/currencies.json")
+    assert currency_session.calls[0][1]["allow_redirects"] is False
+
     write_session = RecordingSession(lambda _url, _kwargs: {"errors": 0, "id": 99})
     write_api = SpritmonitorApi("https://api.spritmonitor.de/v1", 7, "not-a-real-token", "not-a-real-app-id", write_session)
     result = write_api.add_fueling({
         "tank_id": 2, "date": "25.01.2019", "type": "notfull", "odometer": 100100,
         "trip": 100, "quantity": 12.5, "quantityunitid": 5, "fuelsortid": 19,
-        "attributes": "wintertires,trailer",
+        "attributes": "wintertires,trailer", "price": "0.00", "pricetype": 0, "currencyid": 0,
     })
     url, kwargs = write_session.calls[0]
     assert kwargs["allow_redirects"] is False
     assert url.endswith("/vehicle/7/tank/2/fueling.json")
     assert kwargs["params"]["quantityunitid"] == 5
     assert kwargs["params"]["attributes"] == "wintertires,trailer"
+    assert kwargs["params"]["price"] == "0.00"
+    assert kwargs["params"]["pricetype"] == 0
+    assert kwargs["params"]["currencyid"] == 0
     assert result["errors"] == 0
 
     rejected = SpritmonitorApi(
@@ -392,7 +681,7 @@ def test_spritmonitor_documented_response_paging_and_write_contract():
         rejected.add_fueling({
             "tank_id": 2, "date": "25.01.2019", "type": "notfull", "odometer": 100100,
             "trip": 100, "quantity": 12.5, "quantityunitid": 5, "fuelsortid": 19,
-            "attributes": "wintertires",
+            "attributes": "wintertires", "price": "2.50", "pricetype": 0, "currencyid": 0,
         })
 
 
@@ -413,7 +702,7 @@ def test_upstream_clients_disable_redirects_and_reject_all_3xx():
     sm_write_redirect = RecordingSession(lambda _url, _kwargs: {"errors": 0}, status_code=308)
     client = SpritmonitorApi("https://spritmonitor", 7, "secret", "app", sm_write_redirect)
     with pytest.raises(SyncError, match="HTTP 308 redirect"):
-        client.add_fueling({"tank_id": 2, "quantity": 10})
+        client.add_fueling({"tank_id": 2, "quantity": 10, "price": 0, "pricetype": 0, "currencyid": 0})
     assert sm_write_redirect.calls[0][1]["allow_redirects"] is False
 
 

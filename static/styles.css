@@ -162,6 +162,7 @@ a { color: inherit; }
 .preview-meta { display: flex; align-items: center; gap: 9px; margin-top: 19px; padding-bottom: 16px; border-bottom: 1px solid var(--line); color: #77827a; font-size: 10px; }
 .preview-meta .status-dot { width: 6px; height: 6px; }
 .preview-meta__mode { margin-left: auto; color: #758378; font: 500 8px var(--font-mono); letter-spacing: .1em; }
+.energy-estimate-note { margin: 12px 0 0; padding: 9px 11px; border-left: 2px solid #b0c982; background: #f8f9f2; color: #68756a; font-size: 10px; line-height: 1.55; }
 .preview-alerts { display: grid; gap: 8px; margin-top: 14px; }
 .notice { display: flex; gap: 10px; padding: 11px 12px; border: 1px solid #eee0b8; border-radius: 4px; background: #fcf8eb; color: #69561f; font-size: 11px; line-height: 1.55; }
 .notice::before { flex: none; width: 16px; height: 16px; border: 1px solid #c8ae5c; border-radius: 50%; content: "!"; text-align: center; font: 600 10px/15px var(--font-mono); }
@@ -195,6 +196,27 @@ a { color: inherit; }
 .metric dt { overflow: hidden; color: #899188; font: 400 8px var(--font-mono); letter-spacing: .045em; text-overflow: ellipsis; text-transform: uppercase; white-space: nowrap; }
 .metric dd { overflow: hidden; margin: 5px 0 0; color: #27342d; font: 600 13px/1.25 var(--font-display); text-overflow: ellipsis; white-space: nowrap; }
 .metric--attributes dd { font: 500 10px/1.5 var(--font-body); }
+.candidate-cost { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 3px 12px; margin-top: 10px; padding: 10px 12px; border: 1px solid #dce8c8; border-radius: 4px; background: #f6f9ee; }
+.candidate-cost--incomplete { border-color: #eee0b8; background: #fcf8eb; }
+.candidate-cost--ambiguous { border-color: #e8d8a4; background: #fcf8eb; }
+.candidate-cost--missing { border-color: #ead4cc; background: #fbf2ef; }
+.candidate-cost--invalid { border-color: #ead4cc; background: #fbf2ef; }
+.candidate-cost__label { color: #688047; font: 500 8px/1.4 var(--font-mono); letter-spacing: .06em; text-transform: uppercase; }
+.candidate-cost--incomplete .candidate-cost__label { color: #85631e; }
+.candidate-cost--ambiguous .candidate-cost__label { color: #85631e; }
+.candidate-cost--missing .candidate-cost__label { color: #8e493a; }
+.candidate-cost--invalid .candidate-cost__label { color: #8e493a; }
+.candidate-cost__value { color: #294a32; font: 700 14px/1.25 var(--font-display); text-align: right; }
+.candidate-cost--incomplete .candidate-cost__value { color: #765c24; }
+.candidate-cost--ambiguous .candidate-cost__value { color: #765c24; }
+.candidate-cost--missing .candidate-cost__value { color: #85483c; }
+.candidate-cost--invalid .candidate-cost__value { color: #85483c; }
+.candidate-cost__note { grid-column: 1 / -1; margin: 1px 0 0; color: #6b785f; font-size: 9px; line-height: 1.45; }
+.candidate-cost--incomplete .candidate-cost__note { color: #786538; }
+.candidate-cost--ambiguous .candidate-cost__note { color: #786538; }
+.candidate-cost--missing .candidate-cost__note { color: #84584d; }
+.candidate-cost--invalid .candidate-cost__note { color: #84584d; }
+.candidate-cost-block-note { margin: 10px 0 0; padding: 9px 11px; border-left: 2px solid #be7768; background: #fbf2ef; color: #85483c; font-size: 10px; line-height: 1.5; }
 .trailer-period { margin-top: 12px; padding: 10px 12px; border: 1px solid #e8eadf; border-radius: 4px; background: #fafbf7; }
 .trailer-period--unknown { border-color: #eee2bb; background: #fcf8eb; }
 .trailer-period--yes { border-color: #dce8c8; background: #f6f9ee; }

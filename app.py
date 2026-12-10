@@ -69,6 +69,13 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/v1/ui-config")
+def ui_config() -> dict[str, bool]:
+    # Presentation hint only: this never changes require_admin or the protected routes.
+    proxy_managed_auth = os.getenv("UI_PROXY_MANAGED_AUTH", "false").strip().lower() == "true"
+    return {"proxy_managed_auth": proxy_managed_auth}
+
+
 @app.get("/api/v1/preview")
 def preview() -> dict:
     try:
