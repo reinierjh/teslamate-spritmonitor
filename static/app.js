@@ -275,13 +275,17 @@
   }
 
   function drivingStyleLabel(candidate) {
-    const value = candidate?.write_defaults?.drivingstyle;
-    if (value === null || value === undefined || (typeof value === "string" && !value.trim())) return "Not set";
-    if (typeof value !== "string") return "Unavailable";
-    const code = value.trim().toLowerCase();
-    return Object.prototype.hasOwnProperty.call(drivingStyleNames, code)
-      ? drivingStyleNames[code]
-      : `Unrecognised (${value.trim()})`;
+    const defaults = candidate?.write_defaults;
+    if (!defaults || typeof defaults !== "object" || Array.isArray(defaults)
+      || defaults.attributes === null || defaults.attributes === undefined) return "Not set";
+    if (!Array.isArray(defaults.attributes)) return "Unavailable";
+    const tokens = [...new Set(defaults.attributes
+      .filter((value) => typeof value === "string" && value.trim())
+      .map((value) => value.trim().toLowerCase()))];
+    if (!tokens.length) return "Not set";
+    const styles = tokens.filter((token) => Object.prototype.hasOwnProperty.call(drivingStyleNames, token));
+    if (!styles.length) return `Unrecognised (${tokens.join(", ")})`;
+    return styles.map((style) => drivingStyleNames[style]).join(" · ");
   }
 
   function otherAttributeLabel(candidate) {
