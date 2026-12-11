@@ -139,14 +139,33 @@ class FakeDocument {
     const byId = (id) => this.getElementById(id);
     byId("token-entry").append(byId("api-token"));
     byId("token-note").append(byId("token-status"));
-    byId("confirm-form").append(byId("dialog-title"), byId("dialog-summary"));
     const copy = new FakeElement("p", this);
     copy.className = "dialog-copy";
-    byId("confirm-form").append(copy);
+    const detailsSummary = byId("dialog-details-summary");
+    detailsSummary.className = "compact-details__summary";
+    byId("dialog-details").append(detailsSummary, byId("dialog-details-content"));
+    byId("dialog-summary").append(
+      byId("dialog-core-fields"),
+      byId("dialog-risk"),
+      byId("dialog-gps"),
+      byId("dialog-details"),
+    );
     const check = new FakeElement("label", this);
     check.className = "dialog-check";
     check.append(byId("dialog-confirm-check"), new FakeElement("span", this));
-    byId("confirm-form").append(check, byId("dialog-submit"), byId("dialog-edit"), byId("dialog-close"), byId("dialog-cancel"));
+    const actions = new FakeElement("div", this);
+    actions.className = "dialog-actions";
+    actions.append(byId("dialog-edit"), byId("dialog-cancel"), byId("dialog-submit"));
+    byId("confirm-form").append(
+      byId("dialog-close"),
+      byId("dialog-title"),
+      copy,
+      byId("dialog-status"),
+      byId("dialog-summary"),
+      byId("dialog-inputs"),
+      check,
+      actions,
+    );
     ["tyres-form", "trailer-form"].forEach((id) => {
       const form = byId(id);
       form.className = "setting-form";
@@ -192,9 +211,13 @@ function candidate(id, signals, manual = false) {
   };
 }
 
-function loadMockedApp(items, { proxyManagedAuth = true, sensitiveGetsRequireToken = false } = {}) {
+function loadMockedApp(items, { proxyManagedAuth = true, sensitiveGetsRequireToken = false, writeStatus = "succeeded" } = {}) {
   const source = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
-  const ids = [...new Set([...source.matchAll(/el\("([^"]+)"\)/g)].map((match) => match[1]))];
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const ids = [...new Set([
+    ...[...source.matchAll(/el\("([^"]+)"\)/g)].map((match) => match[1]),
+    ...[...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]),
+  ])];
   const document = new FakeDocument(ids);
   const requests = [];
   const responses = {
@@ -203,7 +226,7 @@ function loadMockedApp(items, { proxyManagedAuth = true, sensitiveGetsRequireTok
     "/api/v1/reconciliation": { items: [], warnings: [] },
     "/api/v1/tyres": { items: [] },
     "/api/v1/trailer-days": { items: [] },
-    "/api/v1/write": { status: "succeeded" },
+    "/api/v1/write": { status: writeStatus },
   };
   const context = {
     document,
@@ -245,6 +268,11 @@ function loadMockedApp(items, { proxyManagedAuth = true, sensitiveGetsRequireTok
 }
 
 function tick() { return new Promise((resolve) => setImmediate(resolve)); }
+function dialogDetails(document) { return document.getElementById("dialog-details-content"); }
+function dialogFields(document) { return document.getElementById("dialog-summary").querySelectorAll(".dialog-summary-item"); }
+function dialogField(document, label) {
+  return dialogFields(document).find((item) => item.firstElementChild?.textContent === label);
+}
 
 test("candidate and both confirmation flows show null as unknown and preserve numeric zero", async () => {
   const regular = candidate("regular-null", { end_percent: null, charging_duration_min: null });
@@ -267,12 +295,12 @@ test("candidate and both confirmation flows show null as unknown and preserve nu
   const cards = document.querySelectorAll(".candidate-card");
   assert.equal(cards.length, 2);
   const regularCard = cards.find((card) => card.querySelector(".candidate-date")?.textContent === "10 December 2026");
-  const cardSignals = cards.map((card) => card.querySelector(".session-signals")?.textContent || "").join(" ");
+  const cardSignals = cards.map((card) => card.querySelector(".candidate-details")?.textContent || "").join(" ");
   assert.match(cardSignals, /Not sent/);
   assert.match(cardSignals, /0%/);
   assert.match(cardSignals, /0 min/);
   assert.match(cardSignals, /elapsed sampling time/);
-  assert.match(cardSignals, /Gaps between grouped sessions are excluded/);
+  assert.match(cardSignals, /gaps are excluded/i);
   assert.ok(regularCard);
 
   const regularWrite = document.querySelectorAll(".candidate-write").find((button) => button.dataset.candidateId === "regular-null");
@@ -280,18 +308,16 @@ test("candidate and both confirmation flows show null as unknown and preserve nu
   regularWrite.closest(".candidate-actions").querySelector(".candidate-confirm input").dispatchEvent({ type: "change" });
   regularWrite.click();
   let confirmation = document.getElementById("dialog-summary");
-  let signalItems = confirmation.querySelectorAll(".session-signal-summary-item");
-  assert.equal(signalItems.length, 3);
-  const sentFieldLabels = confirmation.querySelectorAll(".dialog-summary-item")
+  const sentFieldLabels = dialogFields(document)
     .map((item) => item.firstElementChild?.textContent);
-  ["Date", "Odometer", "Distance", "Energy used", "Total price", "Entry type", "Driving style", "Road types", "Tyres / trailer", "Charge type", "Measurement", "End charge", "Session duration", "Average power"]
+  ["Date", "Odometer", "Distance", "Energy used (est.)", "Total cost", "Entry type", "Driving style", "Road types", "Tyres / trailer", "Charge type", "Measurement", "End charge", "Session duration", "Peak power (observed)"]
     .forEach((label) => assert.ok(sentFieldLabels.includes(label), `final review should name the sent field: ${label}`));
-  assert.equal(confirmation.querySelector(".confirmation-methodology")?.open, false, "methodology starts collapsed");
-  assert.match(confirmation.querySelector(".proposed-note__text")?.textContent || "", /Not available · not sent/);
-  assert.match(signalItems[0].textContent, /End charge.*Not sent/);
-  assert.match(signalItems[1].textContent, /Session duration.*Not sent/);
-  assert.match(confirmation.textContent, /The server sends available previewed values/);
-  assert.match(confirmation.textContent, /active charge time/);
+  assert.equal(document.getElementById("dialog-details").open, false, "all secondary fields start collapsed");
+  assert.equal(dialogField(document, "Note to Spritmonitor")?.querySelector("strong")?.textContent, "Not available · not sent");
+  assert.equal(dialogField(document, "End charge")?.querySelector("strong")?.textContent, "Not sent");
+  assert.equal(dialogField(document, "Session duration")?.querySelector("strong")?.textContent, "Not sent");
+  assert.match(dialogDetails(document).textContent, /highest valid TeslaMate sample/i);
+  assert.match(dialogDetails(document).textContent, /elapsed sampling time/);
   document.getElementById("confirm-dialog").close();
 
   const manualWrite = document.querySelectorAll(".candidate-write").find((button) => button.dataset.candidateId === "manual-zero");
@@ -299,8 +325,8 @@ test("candidate and both confirmation flows show null as unknown and preserve nu
   manualCheck.checked = true;
   manualCheck.dispatchEvent({ type: "change" });
   manualWrite.click();
-  assert.match(document.getElementById("dialog-summary").textContent, /0%/);
-  assert.match(document.getElementById("dialog-summary").textContent, /0 min/);
+  assert.match(dialogDetails(document).textContent, /0%/);
+  assert.match(dialogDetails(document).textContent, /0 min/);
 
   document.getElementById("manual-quantity").value = "9.25";
   document.getElementById("manual-price").value = "4.5";
@@ -308,22 +334,23 @@ test("candidate and both confirmation flows show null as unknown and preserve nu
   document.getElementById("manual-price").dispatchEvent({ type: "input" });
   document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
   confirmation = document.getElementById("dialog-summary");
-  signalItems = confirmation.querySelectorAll(".session-signal-summary-item");
-  assert.equal(signalItems.length, 3);
-  const manualFieldLabels = confirmation.querySelectorAll(".dialog-summary-item")
+  const manualFieldLabels = dialogFields(document)
     .map((item) => item.firstElementChild?.textContent);
-  ["Date", "Odometer", "Distance", "Energy to send", "Total price (EUR)", "Entry type", "Driving style", "Road types", "Tyres / trailer", "Charge type", "Measurement", "End charge", "Session duration", "Average power"]
+  ["Date", "Odometer", "Distance", "Energy used", "Total cost", "Entry type", "Driving style", "Road types", "Tyres / trailer", "Charge type", "Measurement", "End charge", "Session duration", "Peak power (observed)"]
     .forEach((label) => assert.ok(manualFieldLabels.includes(label), `manual final review should name the sent field: ${label}`));
-  assert.ok(confirmation.querySelector(".manual-confirmation-note"));
-  assert.match(signalItems[0].textContent, /End charge.*0%/);
-  assert.match(signalItems[1].textContent, /Session duration.*0 min/);
-  assert.match(confirmation.textContent, /elapsed sampling time/);
+  assert.match(document.getElementById("dialog-risk").textContent, /not independently verified/);
+  assert.equal(dialogField(document, "Energy used")?.querySelector("strong")?.textContent, "9.25 kWh");
+  assert.equal(dialogField(document, "Total cost")?.querySelector("strong")?.textContent, "4.5 EUR");
+  assert.equal(dialogField(document, "End charge")?.querySelector("strong")?.textContent, "0%");
+  assert.equal(dialogField(document, "Session duration")?.querySelector("strong")?.textContent, "0 min");
+  assert.match(dialogDetails(document).textContent, /elapsed sampling time/);
 
   const finalCheck = document.getElementById("dialog-confirm-check");
   finalCheck.checked = true;
   finalCheck.dispatchEvent({ type: "change" });
   document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
   await tick();
+  assert.equal(document.getElementById("app-message").textContent, "The session was added to Spritmonitor. The preview is being refreshed.");
   const write = requests.find((request) => request.method === "POST");
   assert.ok(write, "the mocked confirmation should reach the mocked write endpoint");
   const writeBody = JSON.parse(write.body);
@@ -342,6 +369,59 @@ test("candidate and both confirmation flows show null as unknown and preserve nu
   assert.equal(Object.hasOwn(writeBody, "position_context"), false);
   assert.equal(Object.hasOwn(writeBody, "include_position"), false, "unchecked GPS consent must not add a position opt-in");
   assert.ok(requests.every(({ url }) => url.startsWith("/api/v1/")), "every request must stay inside the API mock");
+});
+
+test("saved_unverified_details reports an existing entry, refreshes, and suppresses resubmission", async () => {
+  const mock = loadMockedApp(
+    [candidate("saved-unverified", { proposed_note: "Private note must not appear in the result message." })],
+    { writeStatus: "saved_unverified_details" },
+  );
+  await tick();
+  await tick();
+
+  const document = mock.document;
+  const writeButton = document.querySelector(".candidate-write");
+  const reviewCheck = writeButton.closest(".candidate-actions").querySelector(".candidate-confirm input");
+  reviewCheck.checked = true;
+  reviewCheck.dispatchEvent({ type: "change" });
+  writeButton.click();
+
+  const confirmCheck = document.getElementById("dialog-confirm-check");
+  confirmCheck.checked = true;
+  confirmCheck.dispatchEvent({ type: "change" });
+  document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await tick();
+  await tick();
+
+  const message = document.getElementById("app-message").textContent;
+  assert.equal(message, "Entry found in Spritmonitor; some additional fields could not be verified. Check them before continuing. Do not submit again.");
+  assert.doesNotMatch(message, /private note|unverified_fields|charging_power_kw/i);
+  assert.equal(document.getElementById("app-message").dataset.kind, "info");
+  assert.equal(mock.requests.filter(({ url, method }) => url === "/api/v1/write" && method === "POST").length, 1);
+  assert.equal(mock.requests.filter(({ url, method }) => url === "/api/v1/preview" && method === "GET").length, 2, "refresh preview after the result");
+  assert.equal(document.querySelector(".candidate-write"), null, "the refreshed saved candidate cannot be submitted again");
+
+  document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await tick();
+  assert.equal(mock.requests.filter(({ url, method }) => url === "/api/v1/write" && method === "POST").length, 1, "no retry or second write is sent");
+  assert.ok(mock.requests.every(({ url }) => url.startsWith("/api/v1/")), "all calls remain inside the API mock");
+});
+
+test("a fresh preview with durable saved_unverified_details is labelled and write-locked", async () => {
+  const saved = candidate("durable-saved-unverified", {
+    proposed_note: "Sensitive note stays out of the status message.",
+    write_status: { status: "saved_unverified_details" },
+  });
+  const mock = loadMockedApp([saved]);
+  await tick();
+  await tick();
+
+  const card = mock.document.querySelector(".candidate-card");
+  assert.match(card.querySelector(".candidate-badge")?.textContent || "", /Saved · check details/);
+  assert.equal(card.querySelector(".candidate-write"), null, "durable status disables the write action after reload");
+  assert.equal(card.querySelector(".candidate-saved-note")?.textContent, "Entry already found. Do not submit again.");
+  assert.ok(mock.requests.every(({ url, method }) => url.startsWith("/api/v1/") && method === "GET"), "a fresh preview must not submit another write");
+  assert.doesNotMatch(card.querySelector(".candidate-saved-note")?.textContent || "", /sensitive note/i);
 });
 
 test("entry type uses only the backend proposal in cards and both confirmation flows", async () => {
@@ -382,7 +462,7 @@ test("entry type uses only the backend proposal in cards and both confirmation f
     const summary = document.getElementById("dialog-summary");
     assert.ok(entryTypeRow(summary), `confirmation summary should include entry type: ${summary.textContent}`);
     assert.equal(entryTypeRow(summary)?.querySelector("strong")?.textContent, expected);
-    assert.match(summary.querySelector(".entry-type__dialog-note")?.textContent || "", /SOC100/);
+    assert.match(summary.querySelector(".write-details__method")?.textContent || "", /SOC100/);
     document.getElementById("confirm-dialog").close();
   }
 
@@ -403,7 +483,7 @@ test("entry type uses only the backend proposal in cards and both confirmation f
     document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
     summary = document.getElementById("dialog-summary");
     assert.equal(entryTypeRow(summary)?.querySelector("strong")?.textContent, expected);
-    assert.match(summary.querySelector(".entry-type__dialog-note")?.textContent || "", /SOC100/);
+    assert.match(summary.querySelector(".write-details__method")?.textContent || "", /SOC100/);
     document.getElementById("confirm-dialog").close();
   }
 
@@ -411,11 +491,11 @@ test("entry type uses only the backend proposal in cards and both confirmation f
   assert.ok(requests.every(({ method }) => method === "GET"), "confirmation previews must not write to an endpoint");
 });
 
-test("estimated average charging power shows exact numeric values and reasons without adding write fields", async () => {
+test("observed peak power shows highest-sample values and reasons without adding write fields", async () => {
   const cases = [
-    { id: "valid", charging_power_kw: 7.123456789, charging_power_reason: "Estimated from the available session data.", expected: "7.123456789 kW" },
-    { id: "zero", charging_power_kw: 0, charging_power_reason: "A valid zero was returned.", expected: "Not sent" },
-    { id: "missing", charging_power_kw: null, charging_power_reason: "Average power is unavailable.", expected: "Not sent" },
+    { id: "valid", charging_power_kw: 7.123456789, charging_power_reason: "Highest valid TeslaMate sample.", expected: "7.123456789 kW" },
+    { id: "zero", charging_power_kw: 0, charging_power_reason: "No positive sample was available.", expected: "Not sent" },
+    { id: "missing", charging_power_kw: null, charging_power_reason: "Observed peak is unavailable.", expected: "Not sent" },
   ];
   const items = cases.flatMap(({ id, ...fields }) => [
     candidate(`power-regular-${id}`, fields),
@@ -427,10 +507,10 @@ test("estimated average charging power shows exact numeric values and reasons wi
 
   const cards = document.querySelectorAll(".candidate-card");
   const powerValue = (container) => container.querySelectorAll(".session-signal")
-    .find((item) => item.querySelector("dt")?.textContent === "Average power")
+    .find((item) => item.querySelector("dt")?.textContent === "Peak power (observed)")
     ?.querySelector("dd")?.textContent;
-  const confirmationPowerValue = (container) => container.querySelectorAll(".session-signal-summary-item")
-    .find((item) => item.firstElementChild?.textContent === "Average power")
+  const confirmationPowerValue = (container) => container.querySelectorAll(".dialog-summary-item")
+    .find((item) => item.firstElementChild?.textContent === "Peak power (observed)")
     ?.querySelector("strong")?.textContent;
 
   for (const { id, expected, charging_power_reason: reason } of cases) {
@@ -439,8 +519,9 @@ test("estimated average charging power shows exact numeric values and reasons wi
       assert.ok(card, `card for ${prefix}-${id} should be rendered`);
       const panel = card.querySelector(".session-signals");
       assert.equal(powerValue(panel), expected);
-      assert.match(panel.textContent, /not necessarily a Grafana measurement/);
-      assert.ok(panel.querySelector(".session-signal-reason")?.textContent.includes(reason));
+      assert.match(card.querySelector(".session-signals__note")?.textContent || "", /highest valid TeslaMate sample/i);
+      assert.match(card.querySelector(".session-signals__note")?.textContent || "", /not necessarily the charger's nominal output/i);
+      assert.ok(card.querySelector(".session-signal-reason")?.textContent.includes(reason));
     }
   }
 
@@ -453,8 +534,8 @@ test("estimated average charging power shows exact numeric values and reasons wi
     button.click();
     let summary = document.getElementById("dialog-summary");
     assert.equal(confirmationPowerValue(summary), expected);
-    assert.ok(summary.querySelector(".session-signal-reason")?.textContent.includes(reason));
-    assert.match(summary.querySelector(".session-signals__confirmation-note")?.textContent || "", /not necessarily a Grafana measurement/);
+    assert.ok(dialogDetails(document).querySelector(".session-signal-reason")?.textContent.includes(reason));
+    assert.match(dialogDetails(document).querySelector(".write-details__method")?.textContent || "", /highest valid TeslaMate sample/i);
     document.getElementById("confirm-dialog").close();
   }
 
@@ -467,7 +548,7 @@ test("estimated average charging power shows exact numeric values and reasons wi
     button.click();
     let summary = document.getElementById("dialog-summary");
     assert.equal(confirmationPowerValue(summary), expected);
-    assert.ok(summary.querySelector(".session-signal-reason")?.textContent.includes(reason));
+    assert.ok(dialogDetails(document).querySelector(".session-signal-reason")?.textContent.includes(reason));
 
     document.getElementById("manual-quantity").value = "9.25";
     document.getElementById("manual-price").value = "4.5";
@@ -476,8 +557,8 @@ test("estimated average charging power shows exact numeric values and reasons wi
     document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
     summary = document.getElementById("dialog-summary");
     assert.equal(confirmationPowerValue(summary), expected);
-    assert.ok(summary.querySelector(".session-signal-reason")?.textContent.includes(reason));
-    assert.match(summary.querySelector(".session-signals__confirmation-note")?.textContent || "", /not necessarily a Grafana measurement/);
+    assert.ok(dialogDetails(document).querySelector(".session-signal-reason")?.textContent.includes(reason));
+    assert.match(dialogDetails(document).querySelector(".write-details__method")?.textContent || "", /highest valid TeslaMate sample/i);
     document.getElementById("confirm-dialog").close();
   }
 
@@ -503,16 +584,15 @@ test("measurement source respects manual totals and uses the TeslaMate warning o
     .find((item) => item.firstElementChild?.textContent === "Measurement");
   const assertWarning = (container, manualReview = false) => {
     const warning = container.querySelector(".measurement-source__warning")
-      || container.querySelector(".measurement-source__dialog-warning");
+      || container.querySelector(".write-details__method");
     assert.ok(warning);
     if (manualReview) {
-      assert.match(warning.textContent, /Manual energy and price are entered by you/);
-      assert.match(warning.textContent, /No measurement source is set or sent/);
+      assert.match(warning.textContent, /Manual totals are entered by you/);
+      assert.match(warning.textContent, /No measurement source is sent/);
       assert.doesNotMatch(warning.textContent, /TeslaMate's energy used/);
     } else {
-      assert.match(warning.textContent, /TeslaMate's energy used is a vehicle-derived estimate/);
-      assert.match(warning.textContent, /may include charging losses/);
-      assert.match(warning.textContent, /Vehicle measurement source as excluding charging losses/);
+      assert.match(warning.textContent, /TeslaMate energy may include charging losses/);
+      assert.match(warning.textContent, /Vehicle source excludes them/);
     }
   };
 
@@ -594,7 +674,8 @@ test("automatic and manual notes are shown exactly as plain text in preview and 
     return typeof value === "string" && value.trim() ? value : "Not available · not sent";
   };
   const assertPlainNote = (container, expected) => {
-    const value = container.querySelector(".proposed-note__text");
+    const value = container.querySelector(".proposed-note__text")
+      || container.querySelector(".write-detail-item--note strong");
     assert.ok(value, "the proposed note value should be present");
     assert.equal(value.textContent, expected);
     assert.equal(value.querySelector("img"), null);
@@ -620,7 +701,6 @@ test("automatic and manual notes are shown exactly as plain text in preview and 
     button.click();
     const summary = document.getElementById("dialog-summary");
     assertPlainNote(summary, expectedNote(id, false));
-    assert.match(summary.querySelector(".proposed-note__copy")?.textContent || "", /server adds this exact text to the entry/i);
     document.getElementById("confirm-dialog").close();
   }
 
@@ -641,7 +721,6 @@ test("automatic and manual notes are shown exactly as plain text in preview and 
     document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
     summary = document.getElementById("dialog-summary");
     assertPlainNote(summary, expectedNote(id, true));
-    assert.match(summary.querySelector(".proposed-note__copy")?.textContent || "", /server adds this exact text to the entry/i);
     document.getElementById("confirm-dialog").close();
   }
 
@@ -700,18 +779,24 @@ test("location is shown as exact plain text or not sent in cards and both confir
   const cards = document.querySelectorAll(".candidate-card");
   const assertLocation = (container, expected, reason) => {
     const location = container.querySelector(".location-preview");
-    assert.ok(location, "location preview should be present");
-    assert.equal(location.querySelector(".location-preview__value")?.textContent, expected);
-    assert.equal(location.querySelector("img"), null, "location markup must remain plain text");
-    assert.ok(location.querySelector(".location-preview__reason")?.textContent.includes(reason));
-    if (expected === "Not set · not sent") {
-      assert.match(location.querySelector(".location-preview__warning")?.textContent || "", /No location value will be sent/);
+    if (location) {
+      assert.equal(location.querySelector(".location-preview__value")?.textContent, expected);
+      assert.equal(location.querySelector("img"), null, "location markup must remain plain text");
+      assert.ok(location.querySelector(".location-preview__reason")?.textContent.includes(reason));
+      if (expected === "Not set · not sent") {
+        assert.match(location.querySelector(".location-preview__warning")?.textContent || "", /No location value will be sent/);
+      } else {
+        assert.match(location.querySelector(".location-preview__warning")?.textContent || "", /Sent only when server location sharing is enabled/);
+      }
+      assert.match(location.querySelector(".location-preview__warning-detail")?.textContent || "", /geofence name/);
+      assert.match(location.querySelector(".location-preview__copy")?.textContent || "", /location sharing is enabled/i);
     } else {
-      assert.match(location.querySelector(".location-preview__warning")?.textContent || "", /visible publicly if server location sharing is enabled/i);
+      assert.equal(dialogField(container.ownerDocument || document, "Charge location (if enabled)")?.querySelector("strong")?.textContent, expected);
+      assert.equal(dialogField(container.ownerDocument || document, "Location context · review only")?.querySelector("strong")?.textContent, reason);
+      if (expected !== "Not set · not sent") {
+        assert.match(container.ownerDocument?.getElementById("dialog-risk")?.textContent || "", /Location may be public if server sharing is enabled/);
+      }
     }
-    assert.match(location.querySelector(".location-preview__warning-detail")?.textContent || "", /Visibility in Spritmonitor may change/);
-    assert.match(location.querySelector(".location-preview__warning-detail")?.textContent || "", /geofence name/);
-    assert.match(location.querySelector(".location-preview__copy")?.textContent || "", /location is sent only when location sharing is enabled/i);
   };
 
   for (const { id, expected, location_reason: reason } of cases) {
@@ -805,7 +890,7 @@ test("GPS position is shown exactly as plain text or not sent in both confirmati
     assert.ok(gps, "GPS preview should be present");
     assert.equal(gps.querySelector(".gps-position__value")?.textContent, expected);
     assert.equal(gps.querySelector("img"), null, "position markup must remain plain text");
-    assert.ok(gps.querySelector(".gps-position__reason")?.textContent.includes(reason));
+    assert.ok(container.querySelector(".gps-position__reason")?.textContent.includes(reason));
     const hasContext = typeof context === "string" && Boolean(context.trim());
     if (hasContext) {
       assert.equal(gps.querySelector(".gps-position__context span")?.textContent, context);
@@ -814,22 +899,15 @@ test("GPS position is shown exactly as plain text or not sent in both confirmati
     } else {
       assert.equal(gps.querySelector(".gps-position__context"), null);
     }
-    assert.match(gps.querySelector(".gps-position__warning")?.textContent || "", /can expose a home or other private place/i);
-    const privacyCopy = [
-      gps.querySelector(".gps-position__warning")?.textContent || "",
-      container.querySelector(".location-preview__warning")?.textContent || "",
-    ].join(" ");
-    assert.match(privacyCopy, /visibility may be public or change|visible publicly/i);
-    assert.match(gps.querySelector(".gps-position__warning-detail")?.textContent || "", /exact configured location-name exclusion does not match/i);
-    assert.match(gps.querySelector(".gps-position__warning-detail")?.textContent || "", /unknown or changed names can expose sensitive coordinates/i);
-    assert.match(gps.querySelector(".gps-position__warning-detail")?.textContent || "", /Spritmonitor visibility may be public or change/);
+    assert.match(gps.querySelector(".gps-position__warning")?.textContent || "", /coordinates can identify a private place/i);
+    assert.match(gps.querySelector(".gps-position__warning")?.textContent || "", /may be public/i);
+    assert.match(container.querySelector(".gps-position__warning-detail")?.textContent || "", /exact location-name exclusion does not match/i);
+    assert.match(container.querySelector(".gps-position__warning-detail")?.textContent || "", /unknown or changed names can expose sensitive coordinates/i);
     if (!hasContext && expected !== "Not set · not sent") {
-      assert.match(gps.querySelector(".gps-position__copy")?.textContent || "", /GPS sharing cannot be requested here without a location context/i);
+      assert.match(container.querySelector(".gps-position__copy")?.textContent || "", /GPS sharing is unavailable without a location context/i);
     } else {
-      assert.match(gps.querySelector(".gps-position__copy")?.textContent || "", /server may include GPS only when explicitly configured/i);
-      assert.match(gps.querySelector(".gps-position__copy")?.textContent || "", /omits empty, unknown or mixed location names/i);
+      assert.match(container.querySelector(".gps-position__copy")?.textContent || "", /GPS is sent only when configured and explicitly confirmed/i);
     }
-    assert.match(gps.querySelector(".gps-position__copy")?.textContent || "", /page does not send coordinates/i);
   };
 
   for (const { id, expected, position_reason: reason, position_context: context } of cases) {
@@ -910,7 +988,9 @@ test("GPS consent shows the exact address context even when the text location is
   await tick();
   const cards = document.querySelectorAll(".candidate-card");
   const assertContext = (container, consentExpected) => {
-    assert.equal(container.querySelector(".location-preview__value")?.textContent, "Not set · not sent");
+    const locationValue = container.querySelector(".location-preview__value")
+      || dialogField(container.ownerDocument || document, "Charge location (if enabled)")?.querySelector("strong");
+    assert.equal(locationValue?.textContent, "Not set · not sent");
     const gps = container.querySelector(".gps-position");
     assert.equal(gps.querySelector(".gps-position__context span")?.textContent, context);
     assert.equal(gps.querySelector(".gps-position__context span")?.querySelector("address"), null);
@@ -1022,7 +1102,7 @@ test("GPS inclusion requires fresh explicit consent in normal and manual writes"
   let consent = normal.document.querySelector(".gps-position__consent input");
   assert.ok(consent, "normal final review should offer GPS consent when coordinates exist");
   assert.equal(consent.checked, false, "GPS consent defaults to unchecked");
-  assert.match(normal.document.querySelector(".gps-position__warning")?.textContent || "", /can expose a home/i);
+  assert.match(normal.document.querySelector(".gps-position__warning")?.textContent || "", /coordinates can identify a private place/i);
   assert.match(normal.document.querySelector(".gps-position__consent")?.textContent || "", /not from my home or another private place/);
 
   consent.checked = true;
@@ -1105,6 +1185,8 @@ test("compact review details keep every confirmation action reachable on short s
   assert.match(css, /\.confirm-dialog\s*\{[^}]*overflow-x:\s*hidden/);
   assert.match(css, /width:\s*min\(478px,\s*calc\(100% - 32px/);
   assert.match(app, /function disclosure\(title, className = "compact-details"\)/);
-  assert.match(app, /confirmation-methodology/);
+  assert.match(app, /appendDialogFieldDetails/);
   assert.match(app, /candidate-details/);
+  assert.match(app, /Peak power \(observed\)/);
+  assert.match(app, /Observed peak charging power/);
 });

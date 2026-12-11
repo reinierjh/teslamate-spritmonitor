@@ -80,10 +80,6 @@
               <span id="preview-status" role="status" aria-live="polite">Loading preview…</span>
               <span class="preview-meta__mode">READ ONLY</span>
             </div>
-            <details class="energy-estimate-details compact-details">
-              <summary class="compact-details__summary">About the energy estimate</summary>
-              <div class="compact-details__content"><p class="energy-estimate-note">Energy used is TeslaMate’s estimated charging-side figure, including charging losses — not a direct wallbox measurement. It may be unavailable when a session group is incomplete.</p></div>
-            </details>
             <div id="preview-alerts" class="preview-alerts" aria-live="polite"></div>
             <div id="summary" class="summary-grid" aria-label="Summary" hidden></div>
             <div id="candidate-list" class="candidate-list" aria-live="polite">
@@ -193,7 +189,17 @@
           <p class="eyebrow"><span class="eyebrow__line"></span> Final review</p>
           <h2 id="dialog-title" tabindex="-1">Add this session?</h2>
           <p class="dialog-copy">Review the details below. This entry is sent to Spritmonitor only after you confirm.</p>
-          <div id="dialog-summary" class="dialog-summary"></div>
+          <p id="dialog-status" class="dialog-status" role="status" aria-live="polite"></p>
+          <div id="dialog-summary" class="dialog-summary">
+            <div id="dialog-core-fields" class="dialog-core-fields"></div>
+            <p id="dialog-risk" class="dialog-risk" hidden></p>
+            <div id="dialog-gps" class="dialog-gps" hidden></div>
+            <details id="dialog-details" class="write-details compact-details">
+              <summary id="dialog-details-summary" class="compact-details__summary">All other fields and notes</summary>
+              <div id="dialog-details-content" class="compact-details__content"></div>
+            </details>
+          </div>
+          <div id="dialog-inputs" class="dialog-inputs" hidden></div>
           <label class="dialog-check"><input id="dialog-confirm-check" type="checkbox"><span>I confirm that this entry may be added to Spritmonitor.</span></label>
         </div>
         <div class="dialog-actions">

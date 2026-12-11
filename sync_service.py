@@ -9,7 +9,7 @@ import json
 import os
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone as datetime_timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
@@ -112,6 +112,15 @@ class SpritmonitorWriteSuccess:
     diagnostic: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class SpritmonitorWriteReadback:
+    """Transient write response requiring confirmation from a fresh fueling read."""
+
+    response_id: Any = field(repr=False)
+    diagnostic: dict[str, Any]
+    http_status: int
+
+
 _WRITE_RESPONSE_KEY_ALLOWLIST = frozenset({
     "errors", "errormessages", "id", "success", "status", "result", "data", "error", "message", "code",
 })
@@ -119,7 +128,7 @@ _WRITE_DIAGNOSTIC_CODES = frozenset({
     "confirmed_success", "documented_rejection", "response_missing_errors",
     "response_invalid_errors_type", "response_invalid_errors_value", "response_not_object",
     "invalid_json", "http_error", "invalid_http_status", "transport_timeout", "transport_error",
-    "legacy_unknown",
+    "readback_confirmed", "readback_unconfirmed", "saved_unverified_details", "legacy_unknown",
 })
 _WRITE_VALUE_TYPE_LABELS = frozenset({"null", "boolean", "integer", "number", "string", "object", "array", "other"})
 
@@ -208,10 +217,18 @@ def _diagnostic_from_journal(detail: Any) -> dict[str, Any]:
     response_type = stored.get("response_type")
     if response_type not in _WRITE_VALUE_TYPE_LABELS:
         response_type = None
-    return {
+    result = {
         "code": code, "http_status": safe_status, "response_type": response_type,
         "response_keys": keys, "response_value_types": types,
     }
+    raw_unverified = stored.get("unverified_fields")
+    unverified = sorted({
+        field for field in raw_unverified
+        if isinstance(field, str) and field in _READBACK_UNVERIFIED_FIELD_ALLOWLIST
+    }) if isinstance(raw_unverified, list) else []
+    if unverified:
+        result["unverified_fields"] = unverified
+    return result
 
 
 def _diagnostic_json(diagnostic: dict[str, Any]) -> str:
@@ -602,7 +619,7 @@ class SpritmonitorApi:
             raise SyncError("Spritmonitor /vehicles.json response did not match the official vehicle schema")
         return payload
 
-    def add_fueling(self, values: dict[str, Any]) -> SpritmonitorWriteSuccess:
+    def add_fueling(self, values: dict[str, Any]) -> SpritmonitorWriteSuccess | SpritmonitorWriteReadback:
         price = _as_number(values.get("price"))
         if price is None or price < 0:
             raise UnsafeWrite("A known, non-negative TeslaMate total cost is required for writes")
@@ -611,10 +628,14 @@ class SpritmonitorApi:
             raise UnsafeWrite("A verified Spritmonitor currency ID is required for writes")
         if values.get("pricetype") != 0:
             raise UnsafeWrite("Spritmonitor price type must explicitly be 0 (total price)")
-        url = f"{self.base_url}/vehicle/{self.vehicle_id}/tank/{values.pop('tank_id')}/fueling.json"
+        tank_id = values.get("tank_id")
+        if isinstance(tank_id, bool) or not isinstance(tank_id, int) or tank_id <= 0:
+            raise UnsafeWrite("A verified Spritmonitor tank ID is required for writes")
+        url = f"{self.base_url}/vehicle/{self.vehicle_id}/tank/{tank_id}/fueling.json"
+        params = {key: value for key, value in values.items() if key != "tank_id"}
         # No retries: Spritmonitor's mutation endpoint is GET and has no idempotency key.
         try:
-            response = self.session.get(url, params=values, headers=self.headers,
+            response = self.session.get(url, params=params, headers=self.headers,
                                         timeout=(5, 30), allow_redirects=False)
         except (requests.Timeout, TimeoutError):
             raise SpritmonitorWriteOutcome(
@@ -637,6 +658,14 @@ class SpritmonitorApi:
         else:
             invalid_json = False
         outcome, diagnostic = _classify_write_response(payload, status, invalid_json=invalid_json)
+        if (outcome == "unknown" and status == 200 and isinstance(payload, dict)
+                and set(payload) == {"id"}
+                and _canonical_spritmonitor_id(payload.get("id")) is not None):
+            # Keep the returned identifier only on this transient in-memory result. It is
+            # never included in diagnostics, exceptions, the journal, or API responses.
+            # This fallback is limited to the sole observed response shape; contradictory
+            # status/error fields or any additional keys remain unknown.
+            return SpritmonitorWriteReadback(payload["id"], diagnostic, status)
         if outcome != "succeeded":
             raise SpritmonitorWriteOutcome(outcome, diagnostic)
         return SpritmonitorWriteSuccess(diagnostic)
@@ -745,6 +774,124 @@ def _as_number(value: Any) -> Decimal | None:
         return number if number.is_finite() else None
     except (InvalidOperation, ValueError):
         return None
+
+
+def _canonical_spritmonitor_id(value: Any) -> str | None:
+    """Accept only positive integer IDs in their canonical decimal representation."""
+    if type(value) is int:
+        return str(value) if value > 0 else None
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*", value):
+        return value
+    return None
+
+
+def _stable_fueling_id_map(fuelings: Any) -> dict[str, dict[str, Any]]:
+    """Validate one complete fueling snapshot; ambiguous IDs make it unusable."""
+    if not isinstance(fuelings, list):
+        raise SyncError("Spritmonitor fueling snapshot was incomplete")
+    indexed: dict[str, dict[str, Any]] = {}
+    for fueling in fuelings:
+        if not isinstance(fueling, dict):
+            raise SyncError("Spritmonitor fueling snapshot was incomplete")
+        entry_id = _canonical_spritmonitor_id(fueling.get("id"))
+        if entry_id is None or entry_id in indexed:
+            raise SyncError("Spritmonitor fueling snapshot had ambiguous entry IDs")
+        indexed[entry_id] = fueling
+    return indexed
+
+
+_READBACK_REQUIRED_FIELDS = {
+    "tank_id": ("tankid", "integer"),
+    "date": ("date", "exact"),
+    "odometer": ("odometer", "number"),
+    "trip": ("trip", "number"),
+    "quantity": ("quantity", "number"),
+    "type": ("type", "exact"),
+    "fuelsortid": ("fuelsortid", "integer"),
+    "quantityunitid": ("quantityunitid", "integer"),
+    "price": ("cost", "number"),
+    "currencyid": ("currencyid", "integer"),
+}
+_READBACK_OPTIONAL_FIELDS = {
+    "percent": ("percent", "number"),
+    "charge_info": ("charge_info", "exact"),
+    "note": ("note", "exact"),
+    "charging_duration": ("charging_duration", "integer"),
+    "charging_power": ("charging_power", "number"),
+    "attributes": ("attributes", "exact"),
+    "streets": ("streets", "exact"),
+    "location": ("location", "exact"),
+    "position": ("position", "exact"),
+}
+_READBACK_UNMAPPED_WRITE_FIELDS = frozenset({
+    # The official fueling read schema has no pricetype property. Do not infer it from
+    # cost: a matching amount cannot prove which write price interpretation was applied.
+    "pricetype",
+})
+_READBACK_UNVERIFIED_FIELD_ALLOWLIST = frozenset({
+    "pricetype", "percent", "charge_info", "note", "charging_duration", "charging_power",
+    "attributes", "streets", "location", "position",
+})
+
+
+def _readback_verification(fueling: dict[str, Any], values: dict[str, Any]
+                           ) -> tuple[bool, list[str]]:
+    """Check core fields exactly and report optional/unmapped data as unverified."""
+    mapped_fields = set(_READBACK_REQUIRED_FIELDS) | set(_READBACK_OPTIONAL_FIELDS)
+    unknown_fields = set(values) - mapped_fields - _READBACK_UNMAPPED_WRITE_FIELDS
+    if unknown_fields:
+        return False, []
+
+    def matches(expected: Any, actual: Any, comparison: str) -> bool:
+        if comparison == "integer":
+            if type(actual) is not int:
+                return False
+            expected_number = _reconciliation_number(expected)
+            return expected_number is not None and Decimal(actual) == expected_number
+        if comparison == "number":
+            if isinstance(actual, bool) or not isinstance(actual, (int, float)):
+                return False
+            expected_number = _reconciliation_number(expected)
+            actual_number = _reconciliation_number(actual)
+            return expected_number is not None and actual_number is not None and expected_number == actual_number
+        return type(actual) is type(expected) and actual == expected
+
+    for request_key, (response_key, comparison) in _READBACK_REQUIRED_FIELDS.items():
+        if request_key not in values or response_key not in fueling or fueling[response_key] is None:
+            return False, []
+        expected, actual = values[request_key], fueling[response_key]
+        if not matches(expected, actual, comparison):
+            return False, []
+    unverified_fields = sorted(_READBACK_UNMAPPED_WRITE_FIELDS.intersection(values))
+    for request_key, (response_key, comparison) in _READBACK_OPTIONAL_FIELDS.items():
+        if request_key not in values:
+            continue
+        if response_key not in fueling or fueling[response_key] is None:
+            if response_key in _READBACK_UNVERIFIED_FIELD_ALLOWLIST:
+                unverified_fields.append(response_key)
+                continue
+            return False, []
+        expected, actual = values[request_key], fueling[response_key]
+        if not matches(expected, actual, comparison):
+            return False, []
+    return True, sorted(set(unverified_fields))
+
+
+def _readback_matches(fueling: dict[str, Any], values: dict[str, Any]) -> bool:
+    """Return true only when every transmitted field is fully verified."""
+    matches, unverified_fields = _readback_verification(fueling, values)
+    return matches and not unverified_fields
+
+
+def _readback_diagnostic(diagnostic: dict[str, Any], *, status: str,
+                         unverified_fields: list[str] | None = None) -> dict[str, Any]:
+    safe = _diagnostic_from_journal(json.dumps(diagnostic))
+    safe["code"] = status if status in {"readback_confirmed", "readback_unconfirmed", "saved_unverified_details"} else "readback_unconfirmed"
+    fields = sorted({field for field in (unverified_fields or [])
+                     if isinstance(field, str) and field in _READBACK_UNVERIFIED_FIELD_ALLOWLIST})
+    if fields:
+        safe["unverified_fields"] = fields
+    return safe
 
 
 def _currency_name_matches(currency_code: str, api_name: Any) -> bool:
@@ -1417,6 +1564,7 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
             ],
             "charging_power_kw": None,
             "charging_power_reason": "Not computed until this is the earliest writable candidate and valid charge details are available.",
+            "charging_power_input_fingerprint": hashlib.sha256(b"not-checked").hexdigest(),
             "charging_duration_min": charging_duration_min,
             "charging_duration_note": charging_duration_note,
             "charging_duration_input_fingerprint": charging_duration_input_fingerprint,
@@ -1658,6 +1806,7 @@ def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
         "charging_duration_input_fingerprint": candidate.get("charging_duration_input_fingerprint"),
         "charging_power_kw": candidate.get("charging_power_kw"),
         "charging_power_reason": candidate.get("charging_power_reason"),
+        "charging_power_input_fingerprint": candidate.get("charging_power_input_fingerprint"),
         "measurement_source": candidate.get("measurement_source"),
         "location": candidate.get("location"),
         "location_reason": candidate.get("location_reason"),
@@ -1988,12 +2137,12 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         },
         "charging_power_contract": {
             "source_field": "charge_details[].charger_details.charger_power",
-            "method": "timestamps are normalized to UTC instants; only consecutive original intervals with two positive endpoint samples are used, weighting the right sample; session estimates are merged by valid measured duration",
-            "quality_policy": "each session needs at least 3 unique positive samples used by at least 2 valid intervals, at least 90% of full-session duration covered by valid intervals, and no adjacent-sample or unobserved-edge interval above 300 seconds",
-            "missing_samples": "zero/None samples are unavailable, never treated as physical zero; intervals are not bridged, and a contiguous unavailable outage above 300 seconds invalidates the session",
-            "session_policy": "reject invalid/out-of-interval timestamps, duplicate charge IDs/timestamps, and overlapping sessions; never count pauses between sessions",
+            "method": "highest positive observed sample across sessions; timestamps are normalized to UTC instants and each sample must fall within its timezone-aware session interval",
+            "quality_policy": "every session needs valid matching charge details and at least one finite positive charger_power sample; duplicate timestamps invalidate that session",
+            "missing_samples": "zero/None samples are unavailable and ignored; a session with no positive sample has no power proposal",
+            "session_policy": "reject invalid/out-of-interval timestamps, duplicate charge IDs/timestamps, or any session without a valid positive sample; mixed-session groups use the maximum of each valid session's observed maximum",
             "invalid_group_power": None,
-            "limitation": "conservative application policy; not an official TeslaMate metric or guarantee of charger-on coverage",
+            "limitation": "highest observed sample; true peak or charger rating may differ; this is not an official TeslaMate metric",
         },
         "measurement_source_contract": {
             "configuration": "MEASUREMENT_SOURCE; empty by default, optional vehicle attribution",
@@ -2102,6 +2251,9 @@ def _charge_type_proposal(tm: TeslaMateReader, group: dict[str, Any], car_id: in
             "and at least one positive charger_power sample per session; proposal remains uncertain"
         )
     charging_power_kw, charging_power_reason = _charging_power_proposal(group, detail_charges)
+    charging_power_input_fingerprint = hashlib.sha256(json.dumps(
+        evidence_results, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
+    ).encode("utf-8")).hexdigest()
     return {
         "charge_type": charge_type,
         "charge_type_reason": reason,
@@ -2110,12 +2262,13 @@ def _charge_type_proposal(tm: TeslaMateReader, group: dict[str, Any], car_id: in
         "charge_type_input_fingerprint": input_fingerprint,
         "charging_power_kw": charging_power_kw,
         "charging_power_reason": charging_power_reason,
+        "charging_power_input_fingerprint": charging_power_input_fingerprint,
     }
 
 
 def _charging_power_proposal(group: dict[str, Any], detail_charges: list[dict[str, Any] | None]
                              ) -> tuple[float | None, str]:
-    """Return a conservative time-weighted right-sample mean under explicit quality bounds."""
+    """Return the highest validated observed sample; never infer a physical peak/rating."""
     charge_ids = [str(value) for value in group.get("charge_ids", [])]
     sessions = group.get("sessions", [])
     if (not charge_ids or len(charge_ids) != len(set(charge_ids))
@@ -2129,8 +2282,8 @@ def _charging_power_proposal(group: dict[str, Any], detail_charges: list[dict[st
             return None, "Unavailable: session identities are missing or duplicated."
         sessions_by_id[charge_id] = session
 
-    parsed_sessions: list[tuple[datetime, datetime, str, dict[str, Any]]] = []
-    for charge_id in charge_ids:
+    per_session_maxima: list[Decimal] = []
+    for charge_id, details_charge in zip(charge_ids, detail_charges):
         session = sessions_by_id.get(charge_id)
         if session is None:
             return None, f"Unavailable: no session interval for charge {charge_id}."
@@ -2138,89 +2291,49 @@ def _charging_power_proposal(group: dict[str, Any], detail_charges: list[dict[st
         end = _explicit_charge_datetime(session.get("end_date"))
         if start is None or end is None or start >= end:
             return None, f"Unavailable: charge {charge_id} needs a valid timezone-aware session interval."
-        parsed_sessions.append((start, end, charge_id, session))
-
-    chronological = sorted(parsed_sessions, key=lambda item: item[0])
-    if any(current[0] < previous[1] for previous, current in zip(chronological, chronological[1:])):
-        return None, "Unavailable: overlapping sessions make charging-power aggregation ambiguous."
-
-    weighted_power_seconds = Decimal("0")
-    covered_seconds_total = Decimal("0")
-    for (_, _, charge_id, session), details_charge in zip(parsed_sessions, detail_charges):
         if details_charge is None:
             return None, f"Unavailable: charge {charge_id} details are missing or invalid."
-        start = _explicit_charge_datetime(session.get("start_date"))
-        end = _explicit_charge_datetime(session.get("end_date"))
-        assert start is not None and end is not None
+        if (not isinstance(details_charge, dict)
+                or details_charge.get("charge_id") is None
+                or isinstance(details_charge.get("charge_id"), bool)
+                or str(details_charge.get("charge_id")) != charge_id):
+            return None, f"Unavailable: charge {charge_id} detail identity did not match."
         samples = details_charge.get("charge_details")
-        if not isinstance(samples, list) or len(samples) < 3:
-            return None, f"Unavailable: charge {charge_id} requires at least 3 power samples."
-
-        timed_power: list[tuple[datetime, Decimal | None]] = []
+        if not isinstance(samples, list) or not samples:
+            return None, f"Unavailable: charge {charge_id} has no power samples."
+        seen_timestamps: set[datetime] = set()
+        observed_powers: list[Decimal] = []
         for sample in samples:
             timestamp = _explicit_charge_datetime(sample.get("date")) if isinstance(sample, dict) else None
             power_value = (sample.get("charger_details", {}).get("charger_power")
                            if isinstance(sample, dict) and isinstance(sample.get("charger_details"), dict)
                            else None)
-            power = _as_number(power_value)
             if timestamp is None:
                 return None, f"Unavailable: charge {charge_id} has a missing or timezone-naive sample timestamp."
-            if power is None and power_value is not None:
-                return None, f"Unavailable: charge {charge_id} has an invalid power sample."
             if timestamp < start or timestamp > end:
                 return None, f"Unavailable: charge {charge_id} has a sample outside its session interval."
-            # TeslaMateApi may coalesce an unavailable sensor reading to zero. Treat
-            # non-positive readings as unavailable; never interpret them as measured zero.
-            timed_power.append((timestamp, power if power is not None and power > 0 else None))
-
-        timed_power.sort(key=lambda item: item[0])
-        timestamps = [item[0] for item in timed_power]
-        if len(timestamps) < 3 or len(set(timestamps)) != len(timestamps):
-            return None, f"Unavailable: charge {charge_id} requires at least 3 strictly different timestamps."
-
-        session_seconds = Decimal(str((end - start).total_seconds()))
-        if ((timestamps[0] - start).total_seconds() > 300
-                or (end - timestamps[-1]).total_seconds() > 300):
-            return None, f"Unavailable: charge {charge_id} has an unobserved session edge above 300 seconds."
-        covered_seconds = Decimal("0")
-        session_power_seconds = Decimal("0")
-        positive_samples_used: set[int] = set()
-        valid_interval_count = 0
-        unavailable_run_seconds = Decimal("0")
-        for index, ((previous_time, previous_power), (right_time, right_power)) in enumerate(
-                zip(timed_power, timed_power[1:])):
-            interval_seconds = Decimal(str((right_time - previous_time).total_seconds()))
-            if interval_seconds <= 0:
-                return None, f"Unavailable: charge {charge_id} sample timestamps are not strictly increasing."
-            if interval_seconds > 300:
-                return None, f"Unavailable: charge {charge_id} has a sample interval above 300 seconds."
-            if previous_power is None or right_power is None:
-                unavailable_run_seconds += interval_seconds
-                if unavailable_run_seconds > 300:
-                    return None, f"Unavailable: charge {charge_id} has a contiguous unavailable-power outage above 300 seconds."
+            if timestamp in seen_timestamps:
+                return None, f"Unavailable: charge {charge_id} has duplicate sample timestamps."
+            seen_timestamps.add(timestamp)
+            if power_value is None:
                 continue
-            unavailable_run_seconds = Decimal("0")
-            valid_interval_count += 1
-            covered_seconds += interval_seconds
-            session_power_seconds += right_power * interval_seconds
-            positive_samples_used.update((index, index + 1))
-        if len(positive_samples_used) < 3 or valid_interval_count < 2:
-            return None, f"Unavailable: charge {charge_id} needs at least 3 positive samples used in 2 valid intervals."
-        if covered_seconds / session_seconds < Decimal("0.90"):
-            return None, f"Unavailable: charge {charge_id} valid intervals cover below 90% of the full session."
-        weighted_power_seconds += session_power_seconds
-        covered_seconds_total += covered_seconds
+            if isinstance(power_value, bool) or not isinstance(power_value, (int, float)):
+                return None, f"Unavailable: charge {charge_id} has an invalid power sample."
+            power = _as_number(power_value)
+            if power is None or power < 0:
+                return None, f"Unavailable: charge {charge_id} has an invalid power sample."
+            # The API may coalesce absent sensor readings to zero; do not interpret those
+            # as physical zero-power samples.
+            if power > 0:
+                observed_powers.append(power)
+        if not observed_powers:
+            return None, f"Unavailable: charge {charge_id} has no finite positive power sample."
+        per_session_maxima.append(max(observed_powers))
 
-    if covered_seconds_total <= 0:
-        return None, "Unavailable: no valid measured power duration is available."
-    rounded_power = (weighted_power_seconds / covered_seconds_total).quantize(
-        Decimal("0.1"), rounding=ROUND_HALF_UP,
-    )
-    if rounded_power <= 0:
-        return None, "Unavailable: rounded mean charging power is not positive."
-    return float(rounded_power), (
-        "Validated time-weighted right-sample mean; each session met the conservative coverage policy. "
-        "This is an estimate from available samples, not an official TeslaMate metric."
+    if not per_session_maxima:
+        return None, "Unavailable: no valid session power samples are available."
+    return float(max(per_session_maxima)), (
+        "Highest observed sample across every valid TeslaMate session; true peak or charger rating may differ."
     )
 
 
@@ -2255,7 +2368,7 @@ class Synchronizer:
                            f"{source_currency!r}")
         return True, None
 
-    def preview(self) -> dict[str, Any]:
+    def _preview_snapshot(self) -> tuple[dict[str, Any], list[dict[str, Any]], TeslaMateReader, SpritmonitorClient]:
         tm, sm = self._clients()
         charges = tm.charges()
         fuelings = sm.fuelings()
@@ -2280,6 +2393,10 @@ class Synchronizer:
             first_write_candidate["write_fingerprint"] = _write_fingerprint(
                 first_write_candidate, self.settings,
             )
+        return preview, fuelings, tm, sm
+
+    def preview(self) -> dict[str, Any]:
+        preview, _fuelings, _tm, _sm = self._preview_snapshot()
         return preview
 
     def reconciliation(self) -> dict[str, Any]:
@@ -2309,7 +2426,7 @@ class Synchronizer:
             raise UnsafeWrite("this candidate has already been attempted; refusing retry")
         # Always refresh both sources immediately before a write. This is a second duplicate check,
         # but cannot eliminate a concurrent external write between this check and Spritmonitor.
-        preview = self.preview()
+        preview, initial_fuelings, tm, sm = self._preview_snapshot()
         candidate = next((item for item in preview["items"] if item.get("candidate_id") == candidate_id), None)
         if candidate is None:
             raise UnsafeWrite("candidate no longer exists in the latest preview")
@@ -2348,12 +2465,20 @@ class Synchronizer:
                 raise UnsafeWrite("candidate has no validated, privacy-checked GPS position to send")
         if self.store.write_status(candidate_id):
             raise UnsafeWrite("this candidate has already been attempted; refusing retry")
-        _, sm = self._clients()
         if _verified_spritmonitor_distance_unit(sm, self.settings.sm_vehicle_id) != "km":
             raise UnsafeWrite("Spritmonitor vehicle tripunit is not verified as km; refusing odometer/trip write")
         currency_verified, currency_error = self._verify_currency(sm)
         if not currency_verified:
             raise UnsafeWrite(currency_error or "Spritmonitor currency is not verified")
+        # The preview refresh above establishes the candidate and existing safety gates.
+        # Take one final complete snapshot immediately before reserving/mutating; require
+        # the full record set to be unchanged so pagination races and ambiguous IDs fail closed.
+        initial_ids = _stable_fueling_id_map(initial_fuelings)
+        final_fuelings = sm.fuelings()
+        final_ids = _stable_fueling_id_map(final_fuelings)
+        if initial_ids != final_ids:
+            raise UnsafeWrite("Spritmonitor fueling snapshot changed during write preparation")
+        prewrite_ids = frozenset(final_ids)
         reserved = self.store.reserve_write(candidate_id, candidate["quantity_kwh"], candidate["charge_ids"])
         if not reserved:
             raise UnsafeWrite("another request already reserved this candidate")
@@ -2378,11 +2503,51 @@ class Synchronizer:
             raise SyncError(
                 "Spritmonitor write outcome is uncertain; this candidate is locked against retries"
             ) from None
-        if isinstance(result, SpritmonitorWriteSuccess):
+        readback_id: Any = None
+        readback_diagnostic: dict[str, Any] | None = None
+        readback_write_status: str | None = None
+        if isinstance(result, SpritmonitorWriteReadback):
+            readback_id = result.response_id
+            readback_diagnostic = result.diagnostic
+        elif isinstance(result, SpritmonitorWriteSuccess):
             outcome = "succeeded"
             diagnostic = _diagnostic_from_journal(json.dumps(result.diagnostic))
         else:
             outcome, diagnostic = _classify_write_response(result)
+        if readback_diagnostic is not None:
+            response_id = _canonical_spritmonitor_id(readback_id)
+            confirmed_readback = False
+            unverified_fields: list[str] = []
+            if response_id is not None and response_id not in prewrite_ids:
+                try:
+                    # Exactly one post-write fueling snapshot request; never retry the mutation
+                    # or the readback after any network, shape, or comparison failure.
+                    readback_fuelings = sm.fuelings()
+                    readback_ids = _stable_fueling_id_map(readback_fuelings)
+                    readback_entry = readback_ids.get(response_id)
+                    if readback_entry is not None:
+                        confirmed_readback, unverified_fields = _readback_verification(readback_entry, values)
+                except Exception:
+                    confirmed_readback = False
+                    unverified_fields = []
+            diagnostic_status = (
+                "readback_confirmed" if confirmed_readback and not unverified_fields else
+                "saved_unverified_details" if confirmed_readback else
+                "readback_unconfirmed"
+            )
+            diagnostic = _readback_diagnostic(
+                readback_diagnostic, status=diagnostic_status, unverified_fields=unverified_fields,
+            )
+            if confirmed_readback:
+                outcome = "succeeded"
+                readback_write_status = (
+                    "saved_unverified_details" if unverified_fields else "succeeded"
+                )
+            else:
+                self.store.finish_write(candidate_id, "unknown", _diagnostic_json(diagnostic))
+                raise SyncError(
+                    "Spritmonitor write outcome is uncertain; this candidate is locked against retries"
+                )
         if outcome != "succeeded":
             journal_status = outcome if outcome == "rejected" else "unknown"
             self.store.finish_write(candidate_id, journal_status, _diagnostic_json(diagnostic))
@@ -2393,9 +2558,10 @@ class Synchronizer:
             raise SyncError(
                 "Spritmonitor write outcome is uncertain; this candidate is locked against retries"
             )
-        self.store.finish_write(candidate_id, "succeeded", _diagnostic_json(diagnostic))
+        write_status = readback_write_status or "succeeded"
+        self.store.finish_write(candidate_id, write_status, _diagnostic_json(diagnostic))
         response = {
-            "candidate_id": candidate_id, "status": "succeeded", "diagnostic": diagnostic,
+            "candidate_id": candidate_id, "status": write_status, "diagnostic": diagnostic,
             "include_position": include_position,
         }
         if normalized_manual_values is not None:

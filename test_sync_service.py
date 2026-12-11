@@ -8,9 +8,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from sync_service import (Settings, StateStore, SpritmonitorApi, SpritmonitorWriteOutcome, SyncError, Synchronizer, TeslaMateApi,
+from sync_service import (Settings, StateStore, SpritmonitorApi, SpritmonitorWriteOutcome,
+                          SpritmonitorWriteReadback, SyncError, Synchronizer, TeslaMateApi,
                           StrictAllowedHostMiddleware, UnsafeWrite, build_preview, build_reconciliation,
-                          make_groups, _write_values)
+                          make_groups, _canonical_spritmonitor_id, _readback_matches,
+                          _write_response_diagnostic, _write_values)
 
 
 def settings(tmp_path):
@@ -748,6 +750,80 @@ class FakeSpritmonitorWithResponse(FakeSpritmonitor):
         return self.response
 
 
+def authentic_readback_fueling(values, entry_id="123", *, include_charge_info=False):
+    """Representative observed /fuelings.json record; charge_info was absent live."""
+    number = lambda value: float(value) if value is not None else None
+    entry = {
+        "id": entry_id,
+        "tankid": values["tank_id"],
+        "date": values["date"],
+        "odometer": number(values["odometer"]),
+        "trip": number(values["trip"]),
+        "quantity": number(values["quantity"]),
+        "type": values["type"],
+        "fuelsortid": values["fuelsortid"],
+        "quantityunitid": values["quantityunitid"],
+        "cost": number(values["price"]),
+        "currencyid": values["currencyid"],
+        "attributes": values.get("attributes"),
+        "charging_duration": values.get("charging_duration"),
+        "charging_power": number(values.get("charging_power")),
+        "location": values.get("location"),
+        "note": values.get("note"),
+        "percent": number(values.get("percent")),
+        "position": values.get("position"),
+        "streets": values.get("streets"),
+    }
+    if include_charge_info and "charge_info" in values:
+        entry["charge_info"] = values["charge_info"]
+    return entry
+
+
+class FakeSpritmonitorReadback(FakeSpritmonitor):
+    def __init__(self, response, *, mutate=None, post_read_error=None, readback_id="123",
+                 include_readback=True, snapshot_change_on_read=None, **kwargs):
+        super().__init__(**kwargs)
+        self.response = response
+        self.mutate = mutate
+        self.post_read_error = post_read_error
+        self.readback_id = readback_id
+        self.include_readback = include_readback
+        self.snapshot_change_on_read = snapshot_change_on_read
+        self.fueling_reads = 0
+        self.initial_fuelings = list(self._fuelings)
+        self.last_readback = None
+
+    def fuelings(self):
+        self.fueling_reads += 1
+        if self.writes:
+            if self.post_read_error is not None:
+                raise self.post_read_error
+            if self.include_readback and isinstance(self.response, dict) and "id" in self.response:
+                record = authentic_readback_fueling(self.writes[-1], self.readback_id)
+                if self.mutate is not None:
+                    self.mutate(record)
+                self.last_readback = record
+                return self.initial_fuelings + [record]
+        if self.snapshot_change_on_read is not None and self.fueling_reads == 3:
+            return self.initial_fuelings + [self.snapshot_change_on_read]
+        return self.initial_fuelings
+
+    def add_fueling(self, values):
+        self.writes.append(values.copy())
+        if isinstance(self.response, Exception):
+            raise self.response
+        if isinstance(self.response, dict) and set(self.response) == {"id"}:
+            diagnostic = _write_response_diagnostic("response_missing_errors", 200, self.response)
+            if _canonical_spritmonitor_id(self.response.get("id")) is None:
+                raise SpritmonitorWriteOutcome("unknown", diagnostic)
+            return SpritmonitorWriteReadback(
+                self.response["id"],
+                diagnostic,
+                200,
+            )
+        return self.response
+
+
 def make_write_sync(tmp_path, sm):
     cfg = settings(tmp_path)
     store = StateStore(cfg.database_path)
@@ -833,6 +909,176 @@ def test_documented_write_success_returns_and_journals_only_safe_diagnostic(tmp_
     assert "private note" not in json.dumps(result)
     assert "secret-token" not in json.dumps(result)
     assert "private.invalid" not in json.dumps(result)
+
+
+def test_id_only_write_reports_saved_unverified_details_for_observed_schema(tmp_path):
+    secret_location = "Private Residence, 123 Example Road"
+    cfg = replace(settings(tmp_path), include_charge_location=True)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row["address"] = secret_location
+    sm = FakeSpritmonitorReadback({"id": "123"}, fuelings=[
+        {"id": 8, "date": "30.04.2026", "odometer": 49900},
+    ])
+    tm = FakeTeslaMateWithDetails([row], {
+        "1": charge_detail(1, samples=[(True, 16.5)]),
+    })
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+
+    result = sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    assert result["status"] == "saved_unverified_details"
+    assert result["diagnostic"]["code"] == "saved_unverified_details"
+    assert result["diagnostic"]["unverified_fields"] == ["charge_info", "pricetype"]
+    assert result["diagnostic"]["http_status"] == 200
+    journal = store.write_status(item["candidate_id"])
+    assert journal["status"] == "saved_unverified_details"
+    assert journal["diagnostic"]["code"] == "saved_unverified_details"
+    assert journal["diagnostic"]["unverified_fields"] == ["charge_info", "pricetype"]
+    assert sm.fueling_reads == 4  # initial preview, refreshed preview, prewrite snapshot, one readback
+    assert set(sm.last_readback) == {
+        "id", "tankid", "date", "odometer", "trip", "quantity", "type", "fuelsortid",
+        "quantityunitid", "cost", "currencyid", "attributes", "charging_duration",
+        "charging_power", "location", "note", "percent", "position", "streets",
+    }
+    assert "charge_info" not in sm.last_readback
+    safe_json = json.dumps({"result": result, "journal": journal})
+    assert "123" not in safe_json
+    assert secret_location not in safe_json
+    assert "Added by TeslaMate" not in safe_json
+    with pytest.raises(UnsafeWrite, match="already been attempted"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert len(sm.writes) == 1
+
+
+def test_readback_comparator_verifies_complete_payload_including_optional_and_private_fields():
+    values = {
+        "tank_id": 3, "date": "01.05.2026", "odometer": 50000, "trip": 100,
+        "quantity": "8.25", "type": "notfull", "fuelsortid": 19,
+        "quantityunitid": 5, "price": "10.00", "currencyid": 0,
+        "percent": 72, "charge_info": "ac", "note": "private note",
+        "charging_duration": 95, "charging_power": 11.5,
+        "attributes": "wintertires,normal", "streets": "city",
+        "location": "private address", "position": "52.1,4.3",
+    }
+    record = authentic_readback_fueling(values, include_charge_info=True)
+
+    assert _readback_matches(record, values) is True
+    assert "charging_power" in record and "power" not in record
+    assert "charge_info" in record
+    assert _readback_matches(record, {**values, "pricetype": 0}) is False
+    assert _readback_matches(record, {**values, "stationname": "unmapped"}) is False
+    for key in ("tankid", "date", "odometer", "trip", "quantity", "type", "fuelsortid",
+                "quantityunitid", "cost", "currencyid", "percent", "charge_info", "note",
+                "charging_duration", "charging_power", "attributes", "streets", "location", "position"):
+        changed = dict(record)
+        changed[key] = None
+        assert _readback_matches(changed, values) is False, key
+
+
+@pytest.mark.parametrize("failure", [
+    {"readback_id": "8"},
+    {"include_readback": False},
+    {"readback_id": "invalid-id"},
+    {"mutate": lambda entry: entry.update(id=8)},
+    {"mutate": lambda entry: entry.pop("id")},
+    {"post_read_error": TimeoutError("https://private.invalid/?token=secret")},
+    {"post_read_error": RuntimeError("private network detail")},
+])
+def test_id_only_write_without_new_unambiguous_readback_is_locked_unknown(tmp_path, failure):
+    sm = FakeSpritmonitorReadback({"id": "123"}, fuelings=[
+        {"id": 8, "date": "30.04.2026", "odometer": 49900},
+    ], **failure)
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+
+    with pytest.raises(SyncError, match="outcome is uncertain"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    journal = store.write_status(item["candidate_id"])
+    assert journal["status"] == "unknown"
+    assert journal["diagnostic"]["code"] == "readback_unconfirmed"
+    assert "private.invalid" not in json.dumps(journal)
+    assert "private network detail" not in json.dumps(journal)
+    assert len(sm.writes) == 1
+    with pytest.raises(UnsafeWrite, match="already been attempted"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert len(sm.writes) == 1
+
+
+def test_unstable_prewrite_snapshot_aborts_without_a_mutation(tmp_path):
+    sm = FakeSpritmonitorReadback({"id": "123"}, snapshot_change_on_read={
+        "id": 9, "date": "29.04.2026", "odometer": 49800,
+    }, fuelings=[{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+
+    with pytest.raises(UnsafeWrite, match="snapshot changed"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    assert sm.writes == []
+    assert store.write_status(item["candidate_id"]) is None
+
+
+@pytest.mark.parametrize("fuelings", [
+    [{"id": 8, "date": "30.04.2026", "odometer": 49900},
+     {"id": 8, "date": "29.04.2026", "odometer": 49800}],
+    [{"date": "30.04.2026", "odometer": 49900}],
+])
+def test_ambiguous_prewrite_snapshot_aborts_without_a_mutation(tmp_path, fuelings):
+    sm = FakeSpritmonitorReadback({"id": "123"}, fuelings=fuelings)
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+
+    with pytest.raises((UnsafeWrite, SyncError)):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    assert sm.writes == []
+    assert store.write_status(item["candidate_id"]) is None
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda entry: entry.__setitem__("cost", "9.99"),
+    lambda entry: entry.__setitem__("quantity", "9.99"),
+    lambda entry: entry.__setitem__("note", "different private note"),
+    lambda entry: entry.__setitem__("attributes", "summer tires"),
+    lambda entry: entry.pop("cost"),
+])
+def test_id_only_readback_requires_every_required_and_transmitted_field_to_match(tmp_path, mutation):
+    sm = FakeSpritmonitorReadback({"id": "123"}, mutate=mutation, fuelings=[
+        {"id": 8, "date": "30.04.2026", "odometer": 49900},
+    ])
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+
+    with pytest.raises(SyncError, match="outcome is uncertain"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    assert store.write_status(item["candidate_id"])["status"] == "unknown"
+    assert store.write_status(item["candidate_id"])["diagnostic"]["code"] == "readback_unconfirmed"
+    assert len(sm.writes) == 1
+
+
+@pytest.mark.parametrize("response_id", ["0", "-1", "01", " 123", "+123", 0, -1, True, "12x"])
+def test_missing_errors_response_rejects_noncanonical_or_nonpositive_ids_without_readback(tmp_path, response_id):
+    sm = FakeSpritmonitorReadback({"id": response_id}, fuelings=[
+        {"id": 8, "date": "30.04.2026", "odometer": 49900},
+    ])
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+
+    with pytest.raises(SyncError, match="outcome is uncertain"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    assert store.write_status(item["candidate_id"])["status"] == "unknown"
+    assert store.write_status(item["candidate_id"])["diagnostic"]["code"] == (
+        "response_missing_errors" if _canonical_spritmonitor_id(response_id) is None else "readback_unconfirmed"
+    )
+    assert sm.fueling_reads == 3  # no post-write GET for an invalid ID
+    assert len(sm.writes) == 1
 
 
 @pytest.mark.parametrize(("body", "expected_status", "expected_code", "safe_keys", "safe_types"), [
@@ -2210,6 +2456,166 @@ def test_spritmonitor_documented_response_paging_and_write_contract():
         })
 
 
+def test_real_http_200_id_only_write_result_keeps_id_transient_for_readback():
+    session = RecordingSession(lambda _url, _kwargs: {"id": "123"}, status_code=200)
+    api = SpritmonitorApi("https://api.spritmonitor.de/v1", 7, "token", "app", session)
+
+    result = api.add_fueling({
+        "tank_id": 2, "date": "25.01.2019", "type": "notfull", "odometer": 100100,
+        "trip": 100, "quantity": 12.5, "quantityunitid": 5, "fuelsortid": 19,
+        "price": "2.50", "pricetype": 0, "currencyid": 0,
+    })
+
+    assert result.response_id == "123"
+    assert result.http_status == 200
+    assert result.diagnostic["code"] == "response_missing_errors"
+    assert "123" not in json.dumps(result.diagnostic)
+    assert "123" not in str(result)
+    assert session.calls[0][1]["allow_redirects"] is False
+
+
+def test_synchronizer_with_real_spritmonitor_client_confirms_observed_id_only_write_and_locks(tmp_path):
+    cfg = settings(tmp_path)
+    initial_fuelings = [{"id": 8, "date": "30.04.2026", "odometer": 49900}]
+    mutation_params = {}
+
+    class InspectingSpritmonitorApi(SpritmonitorApi):
+        def add_fueling(self, values):
+            self.values_reference = values
+            result = super().add_fueling(values)
+            self.values_after_call = values.copy()
+            return result
+
+    def recorded_fueling():
+        params = mutation_params
+        return {
+            "id": "123", "tankid": 3, "date": params["date"],
+            "odometer": float(params["odometer"]), "trip": float(params["trip"]),
+            "quantity": float(params["quantity"]), "type": params["type"],
+            "fuelsortid": int(params["fuelsortid"]),
+            "quantityunitid": int(params["quantityunitid"]),
+            "cost": float(params["price"]), "currencyid": int(params["currencyid"]),
+            "attributes": params.get("attributes"), "charging_duration": None,
+            "charging_power": None, "location": None, "note": params.get("note"),
+            "percent": None, "position": None, "streets": None,
+        }
+
+    def respond(url, kwargs):
+        if url.endswith("/fuelings.json"):
+            current = initial_fuelings + ([recorded_fueling()] if mutation_params else [])
+            return current if kwargs["params"]["offset"] == 0 else []
+        if url.endswith("/currencies.json"):
+            return [{"id": 0, "name": "EUR"}]
+        if url.endswith("/units.json"):
+            return {"currency": 0, "volume": 2, "mass": 6, "electricity": 9}
+        if url.endswith("/vehicles.json"):
+            return [{"id": 2, "tripunit": "km"}]
+        if url.endswith("/vehicle/2/tank/3/fueling.json"):
+            mutation_params.update(kwargs["params"])
+            return {"id": "123"}
+        raise AssertionError(f"Unexpected recorded endpoint: {url}")
+
+    session = RecordingSession(respond)
+    sm = InspectingSpritmonitorApi(cfg.sm_url, cfg.sm_vehicle_id, "test-bearer", "test-app", session)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)])
+    sync = Synchronizer(cfg, store, tm, sm)
+    candidate = sync.preview()["items"][0]
+
+    result = sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
+
+    assert result["status"] == "saved_unverified_details"
+    assert result["diagnostic"]["unverified_fields"] == ["pricetype"]
+    status = store.write_status(candidate["candidate_id"])
+    assert status["status"] == "saved_unverified_details"
+    assert status["diagnostic"]["code"] == "saved_unverified_details"
+    assert sm.values_reference is not None
+    assert sm.values_after_call["tank_id"] == 3
+    assert sm.values_reference["tank_id"] == 3
+    assert "/vehicle/2/tank/3/fueling.json" in session.calls[
+        next(i for i, call in enumerate(session.calls) if call[0].endswith("/fueling.json"))
+    ][0]
+    mutation_call = next(call for call in session.calls if call[0].endswith("/fueling.json"))
+    assert "tank_id" not in mutation_call[1]["params"]  # tank ID is in the path, not a query field
+    readback = recorded_fueling()
+    assert set(readback) == {
+        "id", "tankid", "date", "odometer", "trip", "quantity", "type", "fuelsortid",
+        "quantityunitid", "cost", "currencyid", "attributes", "charging_duration",
+        "charging_power", "location", "note", "percent", "position", "streets",
+    }
+    assert "charge_info" not in readback
+    safe = json.dumps({"response": result, "journal": status})
+    assert "123" not in safe
+    calls_before_retry = len(session.calls)
+    with pytest.raises(UnsafeWrite, match="already been attempted"):
+        sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
+    assert len(session.calls) == calls_before_retry
+    assert sum(call[0].endswith("/fueling.json") for call in session.calls) == 1
+
+
+def test_http_200_id_only_write_with_invalid_candidate_id_is_unknown_not_readback_candidate():
+    session = RecordingSession(lambda _url, _kwargs: {"id": "remote-id"}, status_code=200)
+    api = SpritmonitorApi("https://api.spritmonitor.de/v1", 7, "token", "app", session)
+    with pytest.raises(SpritmonitorWriteOutcome) as failure:
+        api.add_fueling({
+            "tank_id": 2, "date": "25.01.2019", "type": "notfull", "odometer": 100100,
+            "trip": 100, "quantity": 12.5, "quantityunitid": 5, "fuelsortid": 19,
+            "price": "2.50", "pricetype": 0, "currencyid": 0,
+        })
+
+    assert failure.value.journal_status == "unknown"
+    assert failure.value.diagnostic["code"] == "response_missing_errors"
+    assert "remote-id" not in json.dumps(failure.value.diagnostic)
+
+
+@pytest.mark.parametrize("payload", [
+    {"id": "123", "success": False},
+    {"id": "123", "error": "rejected"},
+    {"id": "123", "data": {"stored": False}},
+    {"id": "123", "message": "private upstream message"},
+])
+def test_http_200_id_with_contradictory_or_additional_fields_is_never_readback_candidate(payload):
+    session = RecordingSession(lambda _url, _kwargs: payload, status_code=200)
+    api = SpritmonitorApi("https://api.spritmonitor.de/v1", 7, "token", "app", session)
+
+    with pytest.raises(SpritmonitorWriteOutcome) as failure:
+        api.add_fueling({
+            "tank_id": 2, "date": "25.01.2019", "type": "notfull", "odometer": 100100,
+            "trip": 100, "quantity": 12.5, "quantityunitid": 5, "fuelsortid": 19,
+            "price": "2.50", "pricetype": 0, "currencyid": 0,
+        })
+
+    assert failure.value.journal_status == "unknown"
+    assert failure.value.diagnostic["code"] == "response_missing_errors"
+    safe = json.dumps(failure.value.diagnostic)
+    assert "123" not in safe
+    assert "rejected" not in safe
+    assert "private upstream message" not in safe
+    assert len(session.calls) == 1  # mutation response only; no readback was attempted
+
+
+def test_http_200_id_with_extra_error_fields_is_locked_unknown_in_synchronizer(tmp_path):
+    sm = FakeSpritmonitorWithResponse({
+        "id": "123", "success": False, "error": "rejected", "data": {"private": "secret"},
+    }, fuelings=[{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+
+    with pytest.raises(SyncError, match="outcome is uncertain"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    journal = store.write_status(item["candidate_id"])
+    assert journal["status"] == "unknown"
+    assert journal["diagnostic"]["code"] == "response_missing_errors"
+    assert "123" not in json.dumps(journal)
+    assert "secret" not in json.dumps(journal)
+    with pytest.raises(UnsafeWrite, match="already been attempted"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert len(sm.writes) == 1
+
+
 def test_upstream_clients_disable_redirects_and_reject_all_3xx():
     tm_redirect = RecordingSession(
         lambda _url, _kwargs: {"data": {"charges": [], "units": {"unit_of_length": "km"}}},
@@ -2543,7 +2949,7 @@ def test_charge_type_requires_strict_boolean_and_positive_power(tmp_path, fast, 
     assert tm.detail_calls == ["1"]
 
 
-def test_charging_power_is_time_weighted_previewed_fingerprinted_and_written_once(tmp_path):
+def test_charging_power_uses_highest_observed_sample_and_is_written_once(tmp_path):
     cfg = settings(tmp_path)
     store = StateStore(cfg.database_path)
     store.set_tire(date(2026, 1, 1), "wintertires")
@@ -2559,9 +2965,10 @@ def test_charging_power_is_time_weighted_previewed_fingerprinted_and_written_onc
 
     preview = sync.preview()
     item = preview["items"][0]
-    assert item["charging_power_kw"] == 25.0
-    assert "time-weighted right-sample mean" in item["charging_power_reason"]
-    assert preview["charging_power_contract"]["quality_policy"].find("90%") >= 0
+    assert item["charging_power_kw"] == 30.0
+    assert "highest observed sample" in item["charging_power_reason"].lower()
+    assert "true peak or charger rating may differ" in item["charging_power_reason"]
+    assert "at least one finite positive" in preview["charging_power_contract"]["quality_policy"]
     assert item["proposed_note"] == (
         "Added by TeslaMate-Spritmonitor Sync | battery 31% → 57% | estimated used energy"
     )
@@ -2573,7 +2980,7 @@ def test_charging_power_is_time_weighted_previewed_fingerprinted_and_written_onc
     sync.write(item["candidate_id"], item["write_fingerprint"], True)
 
     sent = sm.writes[0]
-    assert sent["charging_power"] == 25.0
+    assert sent["charging_power"] == 30.0
     assert sent["note"] == item["proposed_note"]
     assert sent["type"] == item["fueling_type"] == "notfull"
     assert "source_wallbox" not in sent and "source_vehicle" not in sent
@@ -2592,6 +2999,7 @@ def test_charging_power_fingerprint_binds_raw_timing_even_if_rounded_payload_is_
     sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
     sync = Synchronizer(cfg, store, tm, sm)
     confirmed = sync.preview()["items"][0]
+    detail["data"]["charge"]["charge_details"][0]["charger_details"]["charger_power"] = 10
     detail["data"]["charge"]["charge_details"][1]["date"] = "2026-05-01T09:04:59+02:00"
     detail["data"]["charge"]["charge_details"][2]["date"] = "2026-05-01T09:09:59+02:00"
     changed = sync.preview()["items"][0]
@@ -2604,17 +3012,59 @@ def test_charging_power_fingerprint_binds_raw_timing_even_if_rounded_payload_is_
     assert sm.writes == []
 
 
-@pytest.mark.parametrize(("points", "end", "expected_reason"), [
-    ([(0, 10), (300, 0), (600, 20)], 600, "contiguous unavailable-power outage above 300 seconds"),
-    ([(0, 10), (300, None), (600, 20)], 600, "contiguous unavailable-power outage above 300 seconds"),
-    ([(0, 10), (300, 20), (300, 30)], 600, "different timestamps"),
-    ([(0, 10), (301, 20), (600, 30)], 600, "above 300 seconds"),
-    ([(0, 10), (300, 20), (600, 30)], 700, "below 90%"),
-    ([(0, 10), (300, 20), (601, 30)], 600, "outside its session"),
-    ([(301, 10), (450, 20), (600, 30)], 600, "session edge above 300 seconds"),
-    ([(0, 10), (300, 20)], 600, "at least 3 power samples"),
+@pytest.mark.parametrize(("samples", "expected"), [
+    ([(0, 0), (300, 0), (600, 0)], None),
+    ([(0, None), (300, None), (600, None)], None),
+    ([(0, 0), (300, 12.5), (600, 0)], 12.5),
+    ([(0, 4), (300, 12.5), (600, 9)], 12.5),
 ])
-def test_charging_power_quality_bounds_fail_closed(tmp_path, points, end, expected_reason):
+def test_charging_power_is_maximum_positive_sample_and_ignores_missing_zero_samples(tmp_path, samples, expected):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    start = "2026-05-01T09:00:00+02:00"
+    row = charge(1, start, 50000, 10, end="2026-05-01T09:10:00+02:00")
+    detail = power_detail_from_offsets(1, start, samples)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMateWithDetails([row], {"1": detail}), sm).preview()["items"][0]
+
+    assert item["charging_power_kw"] == expected
+    if expected is not None:
+        assert "true peak or charger rating may differ" in item["charging_power_reason"]
+
+
+def test_duplicate_power_sample_timestamps_invalidate_power_proposal(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    start = "2026-05-01T09:00:00+02:00"
+    row = charge(1, start, 50000, 10, end="2026-05-01T09:10:00+02:00")
+    detail = dated_charge_detail(1, [
+        (start, 10), ("2026-05-01T09:05:00+02:00", 12),
+        ("2026-05-01T09:05:00+02:00", 15),
+    ])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMateWithDetails([row], {"1": detail}), sm).preview()["items"][0]
+
+    assert item["charging_power_kw"] is None
+    assert "duplicate sample timestamps" in item["charging_power_reason"]
+
+
+@pytest.mark.parametrize(("points", "end", "expected_power"), [
+    ([(0, 10), (300, 0), (600, 20)], 600, 20.0),
+    ([(0, 10), (300, None), (600, 20)], 600, 20.0),
+    ([(0, 10), (300, 20), (300, 30)], 600, None),
+    ([(0, 10), (301, 20), (600, 30)], 600, 30.0),
+    ([(0, 10), (300, 20), (600, 30)], 700, 30.0),
+    ([(0, 10), (300, 20), (601, 30)], 600, None),
+    ([(301, 10), (450, 20), (600, 30)], 600, 30.0),
+    ([(0, 10), (300, 20)], 600, 20.0),
+])
+def test_charging_power_uses_samples_only_when_timestamps_and_values_are_valid(tmp_path, points, end, expected_power):
     cfg = settings(tmp_path)
     store = StateStore(cfg.database_path)
     store.set_tire(date(2026, 1, 1), "wintertires")
@@ -2629,8 +3079,9 @@ def test_charging_power_quality_bounds_fail_closed(tmp_path, points, end, expect
         {"id": 8, "date": "30.04.2026", "odometer": 49900},
     ])).preview()["items"][0]
 
-    assert item["charging_power_kw"] is None
-    assert expected_reason in item["charging_power_reason"]
+    assert item["charging_power_kw"] == expected_power
+    if expected_power is None:
+        assert "Unavailable:" in item["charging_power_reason"]
 
 
 def test_power_estimate_accepts_one_coalesced_non_positive_sample_at_99_1_percent_coverage(tmp_path):
@@ -2649,8 +3100,7 @@ def test_power_estimate_accepts_one_coalesced_non_positive_sample_at_99_1_percen
 
     assert len(points) == 112
     assert item["charging_power_kw"] == 119.6
-    assert "time-weighted right-sample mean" in item["charging_power_reason"]
-    assert "estimate" in item["charging_power_reason"]
+    assert "highest observed sample" in item["charging_power_reason"].lower()
 
 
 def test_charging_power_ignores_one_interior_zero_without_bridging_and_uses_full_session_coverage(tmp_path):
@@ -2669,7 +3119,7 @@ def test_charging_power_ignores_one_interior_zero_without_bridging_and_uses_full
     item = Synchronizer(cfg, store, FakeTeslaMateWithDetails([row], {"799": detail}), sm).preview()["items"][0]
 
     assert item["charging_power_kw"] == 119.6
-    assert "estimate" in item["charging_power_reason"]
+    assert "true peak or charger rating may differ" in item["charging_power_reason"]
 
 
 @pytest.mark.parametrize("missing_side", ["early", "late"])
@@ -2690,8 +3140,7 @@ def test_charging_power_coverage_includes_missing_early_and_late_session_interva
 
     item = Synchronizer(cfg, store, FakeTeslaMateWithDetails([row], {"800": detail}), sm).preview()["items"][0]
 
-    assert item["charging_power_kw"] is None
-    assert "cover below 90% of the full session" in item["charging_power_reason"]
+    assert item["charging_power_kw"] == 10.0
 
 
 def test_charging_power_does_not_bridge_holes_and_rejects_long_contiguous_missing_outage(tmp_path):
@@ -2705,8 +3154,7 @@ def test_charging_power_does_not_bridge_holes_and_rejects_long_contiguous_missin
     details = power_detail_from_offsets(801, start, points)
     sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
     hole_item = Synchronizer(cfg, store, FakeTeslaMateWithDetails([row], {"801": details}), sm).preview()["items"][0]
-    assert hole_item["charging_power_kw"] is None
-    assert "at least 3 positive samples used in 2 valid intervals" in hole_item["charging_power_reason"]
+    assert hole_item["charging_power_kw"] == 10.0
 
     row_long = charge(802, start, 50000, 10, end="2026-05-01T09:16:40+02:00")
     long_points = [(index * 10, 0 if 20 <= index <= 60 else 10) for index in range(101)]
@@ -2714,8 +3162,7 @@ def test_charging_power_does_not_bridge_holes_and_rejects_long_contiguous_missin
     long_item = Synchronizer(
         cfg, store, FakeTeslaMateWithDetails([row_long], {"802": long_detail}), sm,
     ).preview()["items"][0]
-    assert long_item["charging_power_kw"] is None
-    assert "contiguous unavailable-power outage above 300 seconds" in long_item["charging_power_reason"]
+    assert long_item["charging_power_kw"] == 10.0
 
 
 def test_charging_power_rejects_naive_sample_timestamp_and_rounds_half_up(tmp_path):
@@ -2740,7 +3187,7 @@ def test_charging_power_rejects_naive_sample_timestamp_and_rounds_half_up(tmp_pa
         1, start, [(0, 10.05), (300, 10.05), (600, 10.05)],
     )
     rounded = Synchronizer(cfg, store, tm, sm).preview()["items"][0]
-    assert rounded["charging_power_kw"] == 10.1
+    assert rounded["charging_power_kw"] == 10.05
 
 
 def test_charging_power_uses_actual_elapsed_time_across_dst_transition(tmp_path):
@@ -2759,10 +3206,10 @@ def test_charging_power_uses_actual_elapsed_time_across_dst_transition(tmp_path)
 
     item = Synchronizer(cfg, store, FakeTeslaMateWithDetails([row], {"1": detail}), sm).preview()["items"][0]
 
-    assert item["charging_power_kw"] == 25.0
+    assert item["charging_power_kw"] == 30.0
 
 
-def test_charging_power_combines_session_means_without_inter_session_pause(tmp_path):
+def test_charging_power_uses_maximum_observed_sample_across_sessions(tmp_path):
     cfg = settings(tmp_path)
     store = StateStore(cfg.database_path)
     store.set_tire(date(2026, 1, 1), "wintertires")
@@ -2780,10 +3227,10 @@ def test_charging_power_combines_session_means_without_inter_session_pause(tmp_p
 
     item = Synchronizer(cfg, store, FakeTeslaMateWithDetails(rows, details), sm).preview()["items"][0]
 
-    assert item["charging_power_kw"] == 26.7
+    assert item["charging_power_kw"] == 30.0
 
 
-def test_charging_power_requires_every_session_to_be_valid_and_rejects_overlap_or_duplicate_ids(tmp_path):
+def test_charging_power_requires_every_session_and_allows_mixed_session_maxima(tmp_path):
     cfg = settings(tmp_path)
     store = StateStore(cfg.database_path)
     store.set_tire(date(2026, 1, 1), "wintertires")
@@ -2798,8 +3245,8 @@ def test_charging_power_requires_every_session_to_be_valid_and_rejects_overlap_o
     }
     sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
     multi = Synchronizer(cfg, store, FakeTeslaMateWithDetails([good, second], details), sm).preview()["items"][0]
-    assert multi["charging_power_kw"] is None
-    assert "charge 2" in multi["charging_power_reason"]
+    assert multi["charging_power_kw"] == 30.0
+    assert multi["status"] == "review_required"
 
     overlap = charge(2, "2026-05-01T09:05:00+02:00", 50000, 10,
                      end="2026-05-01T09:15:00+02:00")
@@ -2810,8 +3257,7 @@ def test_charging_power_requires_every_session_to_be_valid_and_rejects_overlap_o
     overlap_item = Synchronizer(
         cfg, store, FakeTeslaMateWithDetails([good, overlap], overlap_details), sm,
     ).preview()["items"][0]
-    assert overlap_item["charging_power_kw"] is None
-    assert "overlapping sessions" in overlap_item["charging_power_reason"]
+    assert overlap_item["charging_power_kw"] == 30.0
 
     duplicate = charge(1, "2026-05-01T12:00:00+02:00", 50000, 10,
                        end="2026-05-01T12:10:00+02:00")
@@ -2839,6 +3285,7 @@ def test_mixed_session_proposals_and_invalid_details_are_unknown(tmp_path):
 
     assert item["charge_type"] is None
     assert "mixed" in item["charge_type_reason"]
+    assert item["charging_power_kw"] is None
     assert tm.detail_calls == ["1", "2"]
 
 
@@ -2862,6 +3309,7 @@ def test_charge_detail_errors_or_mismatches_are_unknown_not_write_blockers(tmp_p
 
     assert item["status"] == "eligible_for_explicit_write"
     assert item["charge_type"] is None
+    assert item["charging_power_kw"] is None
     sync.write(item["candidate_id"], item["write_fingerprint"], True)
     sent = sm.writes[0]
     assert "charge_info" not in sent
