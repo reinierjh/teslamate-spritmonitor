@@ -459,6 +459,38 @@ class FakeTeslaMate:
         return self.rows
 
 
+class FakeTeslaMateWithDetails(FakeTeslaMate):
+    def __init__(self, rows, details):
+        super().__init__(rows)
+        self.details = details
+        self.detail_calls = []
+
+    def charge_details(self, charge_id):
+        self.detail_calls.append(str(charge_id))
+        value = self.details[str(charge_id)]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+def charge_detail(charge_id, *, car_id=1, samples=None):
+    if samples is None:
+        samples = [(False, 11)]
+    return {
+        "data": {
+            "car": {"car_id": car_id},
+            "charge": {
+                "charge_id": charge_id,
+                "charge_details": [
+                    {"fast_charger_info": {"fast_charger_present": fast},
+                     "charger_details": {"charger_power": power}}
+                    for fast, power in samples
+                ],
+            },
+        }
+    }
+
+
 class FakeSpritmonitor:
     def __init__(self, fuelings=None, fail=False, currencies=None, units=None, vehicles=None):
         self._fuelings = fuelings or []
@@ -1416,3 +1448,156 @@ def test_reconciliation_converts_known_miles_and_rejects_unknown_unit_without_wr
     with pytest.raises(SyncError, match="Unknown TeslaMate odometer unit"):
         build_reconciliation(sync.teslamate.charges(), sm.fuelings(), "UTC", "yards", True, 0, "EUR", "km")
     assert sm.writes == []
+
+
+@pytest.mark.parametrize(("fast", "power", "expected"), [
+    (True, 11, "dc"), (False, 11, "ac"), (1, 11, None), ("true", 11, None),
+    (None, 11, None), (False, 0, None), (True, None, None),
+])
+def test_charge_type_requires_strict_boolean_and_positive_power(tmp_path, fast, power, expected):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    tm = FakeTeslaMateWithDetails([row], {"1": charge_detail(1, samples=[(fast, power)])})
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, tm, sm).preview()["items"][0]
+
+    assert item["charge_type"] == expected
+    assert item["charge_type_source_uncertain"] is True
+    assert item["charge_type_source"] == "teslamate_api_charge_details"
+    assert bool(item["charge_type_reason"])
+    assert tm.detail_calls == ["1"]
+
+
+def test_mixed_session_proposals_and_invalid_details_are_unknown(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    rows = [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+            charge(2, "2026-05-01T10:00:00+02:00", 50000, 11)]
+    tm = FakeTeslaMateWithDetails(rows, {
+        "1": charge_detail(1, samples=[(True, 11), (True, 0)]),
+        "2": charge_detail(2, samples=[(False, 11)]),
+    })
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, tm, sm).preview()["items"][0]
+
+    assert item["charge_type"] is None
+    assert "mixed" in item["charge_type_reason"]
+    assert tm.detail_calls == ["1", "2"]
+
+
+@pytest.mark.parametrize("bad_detail", [
+    RuntimeError("upstream unavailable"),
+    {"car_id": 99, "charge_id": 1, "charge_details": []},
+    {"car_id": 1, "charge_id": 99, "charge_details": []},
+    {"car_id": 1, "charge_id": 1, "charge_details": [{"fast_charger_info": {}, "charger_details": {}}]},
+])
+def test_charge_detail_errors_or_mismatches_are_unknown_not_write_blockers(tmp_path, bad_detail):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMateWithDetails(
+        [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)], {"1": bad_detail},
+    )
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+
+    assert item["status"] == "eligible_for_explicit_write"
+    assert item["charge_type"] is None
+    sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    sent = sm.writes[0]
+    assert "charge_info" not in sent
+    assert "attributes.ac" not in sent["attributes"]
+    assert "source_wallbox" not in sent
+
+
+def test_known_charge_type_is_sent_only_as_charge_info(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMateWithDetails(
+        [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)],
+        {"1": charge_detail(1, samples=[(True, 16.5)])},
+    )
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+    assert item["charge_type"] == "dc"
+
+    sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    sent = sm.writes[0]
+    assert sent["charge_info"] == "dc"
+    assert "attributes.ac" not in sent["attributes"]
+    assert "source_wallbox" not in sent
+
+
+def test_charge_detail_content_change_makes_write_confirmation_stale(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    details = {"1": charge_detail(1, samples=[(False, 11)])}
+    tm = FakeTeslaMateWithDetails([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)], details)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+    details["1"]["data"]["charge"]["charge_details"][0]["charger_details"]["charger_power"] = 12
+
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert tm.detail_calls == ["1", "1"]
+    assert sm.writes == []
+
+
+def test_charge_details_fetch_only_first_potential_write_candidate(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 31), False)
+    rows = [charge(i, f"2026-05-{i:02d}T09:00:00+02:00", 50000 + i, 10)
+            for i in range(1, 31)]
+    rows.append(charge(31, "2026-05-31T09:00:00+02:00", 60000, 10))
+    details = {str(row["charge_id"]): charge_detail(row["charge_id"]) for row in rows}
+    tm = FakeTeslaMateWithDetails(rows, details)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.05.2026", "odometer": 59900}])
+
+    preview = Synchronizer(cfg, store, tm, sm).preview()
+
+    assert next(item for item in preview["items"] if item.get("odometer_km") == 60000)["status"] == "eligible_for_explicit_write"
+    assert tm.detail_calls == ["31"]
+
+
+def test_teslamate_charge_details_endpoint_validates_response_and_disables_redirects():
+    payload = charge_detail(12)
+    session = RecordingSession(lambda _url, _kwargs: payload)
+    api = TeslaMateApi("http://teslamate", 1, session)
+
+    assert api.charge_details(12) == payload
+    url, kwargs = session.calls[0]
+    assert url.endswith("/api/v1/cars/1/charges/12")
+    assert kwargs["allow_redirects"] is False
+
+    for invalid in (
+        {"error": "not found"},
+        {"data": {"car": {"car_id": 2}, "charge": payload["data"]["charge"]}},
+        {"data": {"car": {"car_id": 1},
+                   "charge": {**payload["data"]["charge"], "charge_id": 99}}},
+        {"data": {"car": {"car_id": 1},
+                   "charge": {"charge_id": 12, "charge_details": "bad"}}},
+    ):
+        with pytest.raises(SyncError):
+            TeslaMateApi("http://teslamate", 1, RecordingSession(lambda _url, _kwargs: invalid)).charge_details(12)
+
+    redirect = RecordingSession(lambda _url, _kwargs: payload, status_code=302)
+    with pytest.raises(SyncError, match="HTTP 302 redirect"):
+        TeslaMateApi("http://teslamate", 1, redirect).charge_details(12)

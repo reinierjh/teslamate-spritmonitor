@@ -435,6 +435,55 @@
       && Number.isFinite(Number(quantity));
   }
 
+  function chargeTypePresentation(candidate) {
+    const type = candidate?.charge_type === "ac"
+      ? "AC"
+      : candidate?.charge_type === "dc"
+        ? "DC"
+        : null;
+    const rawReason = typeof candidate?.charge_type_reason === "string"
+      ? candidate.charge_type_reason.trim()
+      : "";
+    const reason = rawReason.length > 500 ? `${rawReason.slice(0, 500)}…` : rawReason;
+    return { type, reason };
+  }
+
+  function chargeTypeSendValue(candidate) {
+    const { type } = chargeTypePresentation(candidate);
+    return type ? `${type} · will be sent` : "Unknown · not sent";
+  }
+
+  function chargeTypeExplanation(candidate) {
+    const { type, reason } = chargeTypePresentation(candidate);
+    const context = type
+      ? "Inferred from the charging session details, not a physical measurement."
+      : "No AC/DC type could be inferred, so no charge type will be sent.";
+    return reason ? `${context} Reason: ${reason}` : context;
+  }
+
+  function renderChargeType(candidate) {
+    const { type, reason } = chargeTypePresentation(candidate);
+    const panel = element("section", `charge-type charge-type--${type ? type.toLowerCase() : "unknown"}`);
+    panel.setAttribute("aria-label", "Inferred charge type");
+    const heading = element("div", "charge-type__heading");
+    heading.append(element("span", "charge-type__label", "Charge type (inferred)"));
+    heading.append(element("strong", "charge-type__value", type || "Unknown · not sent"));
+    panel.append(heading);
+    panel.append(element("p", "charge-type__note", type
+      ? "Inferred from the charging session details; this is not a physical measurement."
+      : "No AC/DC type could be inferred, so no charge type will be sent."));
+    if (reason) {
+      const reasonLine = element("p", "charge-type__reason");
+      reasonLine.append(element("strong", "", "Reason: "), element("span", "", reason));
+      panel.append(reasonLine);
+    }
+    return panel;
+  }
+
+  function appendChargeTypeConfirmationNote(target, candidate) {
+    target.append(element("p", "charge-type__dialog-note", chargeTypeExplanation(candidate)));
+  }
+
   function renderCost(candidate, manualReview = false) {
     const cost = manualReview
       ? {
@@ -603,6 +652,7 @@
     appendMetric(metrics, "Road types", streetTypesLabel(candidate));
     appendMetric(metrics, "Tyres / trailer", otherAttributeLabel(candidate), "metric--attributes");
     body.append(metrics);
+    body.append(renderChargeType(candidate));
     body.append(renderCost(candidate, manualCandidate));
 
     if (manualCandidate) body.append(renderSplitSessions(candidate));
@@ -1129,6 +1179,7 @@
     const exact = [
       ["Energy to send", `${exactManualNumber(values.quantity_kwh)} kWh`],
       [manualPriceLabel(candidate), exactManualNumber(values.price)],
+      ["Charge type (inferred)", chargeTypeSendValue(candidate)],
       ["Driving style", drivingStyleLabel(candidate)],
       ["Road types", streetTypesLabel(candidate)],
       ["Tyres / trailer", otherAttributeLabel(candidate)],
@@ -1139,6 +1190,7 @@
       summary.append(item);
     });
     summary.append(element("p", "manual-confirmation-note", "These exact numbers will be sent. The energy and price below are not recalculated."));
+    appendChargeTypeConfirmationNote(summary, candidate);
     el("dialog-title").textContent = "Confirm these totals?";
     el("confirm-form").querySelector(".dialog-copy").textContent = "Review the exact values before allowing this manual entry to be sent to Spritmonitor.";
     dialogCheckLabel.querySelector("span").textContent = "I confirm these exact values may be added to Spritmonitor.";
@@ -1212,6 +1264,7 @@
       ["Distance", candidate.trip_km === null || candidate.trip_km === undefined ? "—" : `${numberLabel(candidate.trip_km, 1)} km`],
       ["Energy used (est.)", hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : "—"],
       ["Total charging cost", costPresentation(candidate).value],
+      ["Charge type (inferred)", chargeTypeSendValue(candidate)],
       ["Driving style", drivingStyleLabel(candidate)],
       ["Road types", streetTypesLabel(candidate)],
       ["Tyres / trailer", otherAttributeLabel(candidate)],
@@ -1221,6 +1274,7 @@
       item.append(element("span", "", label), element("strong", "", value));
       summary.append(item);
     });
+    appendChargeTypeConfirmationNote(summary, candidate);
     updateWriteGates();
     confirmDialog.showModal();
     confirmCheck.focus();

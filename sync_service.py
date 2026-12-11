@@ -95,6 +95,7 @@ class UnsafeWrite(SyncError):
 
 class TeslaMateReader(Protocol):
     def charges(self) -> list[dict[str, Any]]: ...
+    def charge_details(self, charge_id: Any) -> dict[str, Any]: ...
 
 
 class SpritmonitorClient(Protocol):
@@ -103,6 +104,49 @@ class SpritmonitorClient(Protocol):
     def units(self) -> dict[str, Any]: ...
     def vehicles(self) -> list[dict[str, Any]]: ...
     def add_fueling(self, values: dict[str, Any]) -> dict[str, Any]: ...
+
+
+def _validate_charge_detail_response(payload: Any, car_id: Any, charge_id: Any) -> dict[str, Any]:
+    """Validate the current TeslaMateApi GET /charges/:charge_id response contract."""
+    if not isinstance(payload, dict):
+        raise SyncError("TeslaMateApi charge details response was not an object")
+    if any(key in payload and payload[key] not in (None, [], {}, "") for key in ("error", "errors")):
+        raise SyncError("TeslaMateApi charge details returned an error payload")
+    data = payload.get("data")
+    car = data.get("car") if isinstance(data, dict) else None
+    charge = data.get("charge") if isinstance(data, dict) else None
+    if not isinstance(car, dict):
+        raise SyncError("TeslaMateApi charge details response did not contain data.car")
+    if not isinstance(charge, dict):
+        raise SyncError("TeslaMateApi charge details response did not contain data.charge")
+
+    def same_identifier(actual: Any, expected: Any) -> bool:
+        return (actual is not None and not isinstance(actual, bool)
+                and str(actual) == str(expected))
+
+    if not same_identifier(car.get("car_id"), car_id):
+        raise SyncError("TeslaMateApi charge details car_id did not match the requested car")
+    if not same_identifier(charge.get("charge_id"), charge_id):
+        raise SyncError("TeslaMateApi charge details charge_id did not match the requested charge")
+    detail_rows = charge.get("charge_details")
+    if not isinstance(detail_rows, list):
+        raise SyncError("TeslaMateApi data.charge.charge_details was not an array")
+    for row in detail_rows:
+        if not isinstance(row, dict):
+            raise SyncError("TeslaMateApi charge_details entry was not an object")
+        fast_info = row.get("fast_charger_info")
+        charger_info = row.get("charger_details")
+        if (not isinstance(fast_info, dict) or "fast_charger_present" not in fast_info
+                or (fast_info["fast_charger_present"] is not None
+                    and type(fast_info["fast_charger_present"]) is not bool)):
+            raise SyncError("TeslaMateApi fast_charger_info.fast_charger_present had an invalid shape")
+        if not isinstance(charger_info, dict) or "charger_power" not in charger_info:
+            raise SyncError("TeslaMateApi charger_details.charger_power was missing")
+        power = charger_info["charger_power"]
+        if power is not None and (isinstance(power, bool) or not isinstance(power, (int, float))
+                                  or not Decimal(str(power)).is_finite()):
+            raise SyncError("TeslaMateApi charger_details.charger_power had an invalid shape")
+    return charge
 
 
 @dataclass(frozen=True)
@@ -237,6 +281,20 @@ class TeslaMateApi:
                 return all_charges
             page += 1
         raise SyncError("TeslaMateApi returned 10,000+ charges; refusing an incomplete preview")
+
+    def charge_details(self, charge_id: Any) -> dict[str, Any]:
+        """Fetch one charge's documented detail response, without following redirects."""
+        url = f"{self.base_url}/api/v1/cars/{self.car_id}/charges/{charge_id}"
+        response = self.session.get(url, timeout=(5, 30), allow_redirects=False)
+        _raise_for_status_without_redirects(response)
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise SyncError("TeslaMateApi charge details response was not valid JSON") from exc
+        _validate_charge_detail_response(payload, self.car_id, charge_id)
+        # Keep the full envelope so consumers can validate data.car.car_id as well as
+        # data.charge.charge_id rather than trusting this client to have done so.
+        return payload
 
 
 class SpritmonitorApi:
@@ -1014,6 +1072,11 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
         groups.append({
             "candidate_id": _candidate_id(km),
             "charge_ids": ids,
+            "charge_type": None,
+            "charge_type_reason": "charge details have not been checked; no AC/DC type is proposed",
+            "charge_type_source": "teslamate_api_charge_details",
+            "charge_type_source_uncertain": True,
+            "charge_type_input_fingerprint": hashlib.sha256(b"not-checked").hexdigest(),
             "date": last_end_date,
             "start_date": start_dates[0],
             "end_date": last_end_date.isoformat(),
@@ -1074,6 +1137,8 @@ def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, An
     }
     if "streets" in defaults:
         values["streets"] = defaults["streets"]
+    if candidate.get("charge_type") in {"ac", "dc"}:
+        values["charge_info"] = candidate["charge_type"]
     return values
 
 
@@ -1099,6 +1164,11 @@ def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
         "manual_review_eligible": candidate.get("manual_review_eligible", False),
         "manual_review_reasons": candidate.get("manual_review_reasons", []),
         "multi_day_tire_consistent": candidate.get("multi_day_tire_consistent"),
+        "charge_type": candidate.get("charge_type"),
+        "charge_type_reason": candidate.get("charge_type_reason"),
+        "charge_type_source": candidate.get("charge_type_source"),
+        "charge_type_source_uncertain": candidate.get("charge_type_source_uncertain"),
+        "charge_type_input_fingerprint": candidate.get("charge_type_input_fingerprint"),
         "source_currency": settings.teslamate_cost_currency,
         "destination": {
             "sm_url": settings.sm_url,
@@ -1363,6 +1433,72 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
     }
 
 
+def _charge_type_proposal(tm: TeslaMateReader, group: dict[str, Any], car_id: int) -> dict[str, Any]:
+    """Return a cautious AC/DC proposal and a fingerprint of its upstream evidence."""
+    detail_method = getattr(tm, "charge_details", None)
+    raw_results: list[Any] = []
+    session_types: list[str | None] = []
+    failure_reasons: list[str] = []
+    if not callable(detail_method):
+        failure_reasons.append("TeslaMate client does not support the charge details endpoint")
+    else:
+        for charge_id in group.get("charge_ids", []):
+            try:
+                raw = detail_method(charge_id)
+                raw_results.append(raw)
+                details_charge = _validate_charge_detail_response(raw, car_id, charge_id)
+                samples = details_charge["charge_details"]
+                if not samples:
+                    session_types.append(None)
+                    failure_reasons.append(f"charge {charge_id} has no charge detail samples")
+                    continue
+                flags = [sample["fast_charger_info"]["fast_charger_present"] for sample in samples]
+                if any(flag is None for flag in flags) or len(set(flags)) != 1:
+                    session_types.append(None)
+                    failure_reasons.append(f"charge {charge_id} has null or inconsistent fast-charger samples")
+                    continue
+                has_positive_power = any(
+                    sample["charger_details"]["charger_power"] is not None
+                    and sample["charger_details"]["charger_power"] > 0
+                    for sample in samples
+                )
+                if not has_positive_power:
+                    session_types.append(None)
+                    failure_reasons.append(f"charge {charge_id} has no positive charger_power sample")
+                    continue
+                session_types.append("dc" if flags[0] is True else "ac")
+            except Exception as exc:
+                raw_results.append({"charge_id": str(charge_id), "error_type": type(exc).__name__})
+                session_types.append(None)
+                failure_reasons.append(f"charge {charge_id} details unavailable or invalid ({type(exc).__name__})")
+
+    input_fingerprint = hashlib.sha256(json.dumps(
+        raw_results, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
+    ).encode("utf-8")).hexdigest()
+    if failure_reasons:
+        charge_type = None
+        reason = "; ".join(dict.fromkeys(failure_reasons))
+    elif not session_types or any(value is None for value in session_types):
+        charge_type = None
+        reason = "charge details are incomplete; AC/DC type is unknown"
+    elif len(set(session_types)) != 1:
+        charge_type = None
+        reason = "sessions have mixed AC/DC proposals; group type is unknown"
+    else:
+        charge_type = session_types[0]
+        reason = (
+            f"all sessions have strict fast_charger_present={charge_type == 'dc'} samples "
+            "and at least one positive charger_power sample per session; proposal remains uncertain"
+        )
+    return {
+        "charge_type": charge_type,
+        "charge_type_reason": reason,
+        "charge_type_source": "teslamate_api_charge_details",
+        "charge_type_source_uncertain": True,
+        "charge_type_input_fingerprint": input_fingerprint,
+    }
+
+
 class Synchronizer:
     def __init__(self, settings: Settings, store: StateStore, teslamate: TeslaMateReader | None = None,
                  spritmonitor: SpritmonitorClient | None = None):
@@ -1404,8 +1540,22 @@ class Synchronizer:
         if isinstance(tm, TeslaMateApi):
             length_unit = tm.length_unit or ""
         spritmonitor_distance_unit = _verified_spritmonitor_distance_unit(sm, self.settings.sm_vehicle_id)
-        return build_preview(charges, fuelings, self.store, self.settings, length_unit,
-                             currency_verified, currency_error, spritmonitor_distance_unit)
+        preview = build_preview(charges, fuelings, self.store, self.settings, length_unit,
+                                currency_verified, currency_error, spritmonitor_distance_unit)
+        # Details are only useful for the earliest candidate a user could actually write.
+        # Do not multiply requests across historical or blocked groups.
+        first_write_candidate = next((item for item in preview["items"]
+                                      if item.get("candidate_id") and (
+                                          item.get("status") == "eligible_for_explicit_write"
+                                          or item.get("manual_review_eligible"))), None)
+        if first_write_candidate is not None:
+            first_write_candidate.update(_charge_type_proposal(
+                tm, first_write_candidate, self.settings.teslamate_car_id,
+            ))
+            first_write_candidate["write_fingerprint"] = _write_fingerprint(
+                first_write_candidate, self.settings,
+            )
+        return preview
 
     def reconciliation(self) -> dict[str, Any]:
         """Read both paginated sources and compare records; this method never writes."""
