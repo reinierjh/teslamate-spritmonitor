@@ -5,7 +5,7 @@ import os
 from datetime import date
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
@@ -26,6 +26,16 @@ if not allowed_hosts:
     raise ValueError("SYNC_ALLOWED_HOSTS must contain at least one hostname")
 app.add_middleware(StrictAllowedHostMiddleware, allowed_hosts=allowed_hosts)
 app.mount("/static", StaticFiles(directory="static"), name="static")
+
+
+@app.middleware("http")
+async def prevent_api_caching(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/v1/"):
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers.add_vary_header("Authorization")
+        response.headers.add_vary_header("X-Sync-API-Token")
+    return response
 
 
 @app.get("/", include_in_schema=False)
@@ -56,6 +66,7 @@ class WriteInput(BaseModel):
     fingerprint: str = Field(min_length=64, max_length=64, pattern="^[a-f0-9]{64}$")
     confirm: bool = False
     manual_values: ManualValuesInput | None = None
+    include_position: StrictBool = False
 
 
 def require_admin(
@@ -85,7 +96,7 @@ def ui_config() -> dict[str, bool]:
     return {"proxy_managed_auth": proxy_managed_auth}
 
 
-@app.get("/api/v1/preview")
+@app.get("/api/v1/preview", dependencies=[Depends(require_admin)])
 def preview() -> dict:
     try:
         return sync.preview()
@@ -95,7 +106,7 @@ def preview() -> dict:
         raise HTTPException(status_code=502, detail=f"Upstream request failed: {type(exc).__name__}") from exc
 
 
-@app.get("/api/v1/reconciliation")
+@app.get("/api/v1/reconciliation", dependencies=[Depends(require_admin)])
 def reconciliation() -> dict:
     try:
         return sync.reconciliation()
@@ -106,7 +117,7 @@ def reconciliation() -> dict:
         raise HTTPException(status_code=502, detail=f"Upstream request failed: {type(exc).__name__}") from exc
 
 
-@app.get("/api/v1/tyres")
+@app.get("/api/v1/tyres", dependencies=[Depends(require_admin)])
 def get_tires() -> dict:
     return {"items": store.tires()}
 
@@ -117,7 +128,7 @@ def set_tire(payload: TireInput) -> dict:
     return {"effective_date": payload.effective_date.isoformat(), "tire_type": payload.tire_type}
 
 
-@app.get("/api/v1/trailer-days")
+@app.get("/api/v1/trailer-days", dependencies=[Depends(require_admin)])
 def get_trailer_days() -> dict:
     return {"items": store.trailer_days()}
 
@@ -138,7 +149,10 @@ def remove_trailer_day(day: date) -> dict:
 def write(payload: WriteInput) -> dict:
     try:
         manual_values = payload.manual_values.model_dump() if payload.manual_values is not None else None
-        return sync.write(payload.candidate_id, payload.fingerprint, payload.confirm, manual_values)
+        return sync.write(
+            payload.candidate_id, payload.fingerprint, payload.confirm, manual_values,
+            include_position=payload.include_position,
+        )
     except UnsafeWrite as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SyncError as exc:

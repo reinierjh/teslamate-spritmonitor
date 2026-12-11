@@ -93,6 +93,131 @@ class UnsafeWrite(SyncError):
     pass
 
 
+class SpritmonitorWriteOutcome(SyncError):
+    """Write outcome with a strictly value-free API diagnostic."""
+
+    def __init__(self, journal_status: str, diagnostic: dict[str, Any]):
+        self.journal_status = journal_status if journal_status in {"rejected", "unknown"} else "unknown"
+        self.diagnostic = diagnostic
+        message = (
+            "Spritmonitor rejected the entry; this candidate is locked against retries"
+            if self.journal_status == "rejected" else
+            "Spritmonitor write outcome is uncertain; this candidate is locked against retries"
+        )
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class SpritmonitorWriteSuccess:
+    diagnostic: dict[str, Any]
+
+
+_WRITE_RESPONSE_KEY_ALLOWLIST = frozenset({
+    "errors", "errormessages", "id", "success", "status", "result", "data", "error", "message", "code",
+})
+_WRITE_DIAGNOSTIC_CODES = frozenset({
+    "confirmed_success", "documented_rejection", "response_missing_errors",
+    "response_invalid_errors_type", "response_invalid_errors_value", "response_not_object",
+    "invalid_json", "http_error", "invalid_http_status", "transport_timeout", "transport_error",
+    "legacy_unknown",
+})
+_WRITE_VALUE_TYPE_LABELS = frozenset({"null", "boolean", "integer", "number", "string", "object", "array", "other"})
+
+
+def _json_type_label(value: Any) -> str:
+    if value is None:
+        return "null"
+    if type(value) is bool:
+        return "boolean"
+    if type(value) is int:
+        return "integer"
+    if type(value) is float:
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    return "other"
+
+
+_NO_RESPONSE_BODY = object()
+
+
+def _write_response_diagnostic(code: str, http_status: Any,
+                               payload: Any = _NO_RESPONSE_BODY) -> dict[str, Any]:
+    safe_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else None
+    safe_keys = sorted(
+        key for key in payload if isinstance(key, str) and key in _WRITE_RESPONSE_KEY_ALLOWLIST
+    ) if isinstance(payload, dict) else []
+    safe_types = {key: _json_type_label(payload[key]) for key in safe_keys}
+    return {
+        "code": code if code in _WRITE_DIAGNOSTIC_CODES else "legacy_unknown",
+        "http_status": safe_status,
+        "response_type": None if payload is _NO_RESPONSE_BODY else _json_type_label(payload),
+        "response_keys": safe_keys,
+        "response_value_types": safe_types,
+    }
+
+
+def _classify_write_response(payload: Any, http_status: Any = None, *, invalid_json: bool = False
+                             ) -> tuple[str, dict[str, Any]]:
+    # The official Spritmonitor Add_Fuel_Entry sample documents `errors` as an integer:
+    # 0 means stored; a positive count means rejected, with errormessages describing fields.
+    # Missing or non-integer errors are deliberately not interpreted as success.
+    if http_status is not None and (type(http_status) is not int or not 100 <= http_status <= 599):
+        return "unknown", _write_response_diagnostic("invalid_http_status", None)
+    if http_status is not None and http_status != 200:
+        return "unknown", _write_response_diagnostic("http_error", http_status, payload)
+    if invalid_json:
+        return "unknown", _write_response_diagnostic("invalid_json", http_status)
+    if not isinstance(payload, dict):
+        return "unknown", _write_response_diagnostic("response_not_object", http_status, payload)
+    if "errors" not in payload:
+        return "unknown", _write_response_diagnostic("response_missing_errors", http_status, payload)
+    errors = payload["errors"]
+    if type(errors) is not int:
+        return "unknown", _write_response_diagnostic("response_invalid_errors_type", http_status, payload)
+    if errors < 0:
+        return "unknown", _write_response_diagnostic("response_invalid_errors_value", http_status, payload)
+    if errors == 0:
+        return "succeeded", _write_response_diagnostic("confirmed_success", http_status, payload)
+    return "rejected", _write_response_diagnostic("documented_rejection", http_status, payload)
+
+
+def _diagnostic_from_journal(detail: Any) -> dict[str, Any]:
+    """Sanitize current diagnostics; old raw text/response bodies are hidden, not rewritten."""
+    try:
+        stored = json.loads(detail) if isinstance(detail, str) else None
+    except (json.JSONDecodeError, TypeError):
+        stored = None
+    if not isinstance(stored, dict) or stored.get("code") not in _WRITE_DIAGNOSTIC_CODES:
+        return _write_response_diagnostic("legacy_unknown", None)
+    code = stored.get("code")
+    http_status = stored.get("http_status")
+    safe_status = http_status if type(http_status) is int and 100 <= http_status <= 599 else None
+    raw_keys = stored.get("response_keys")
+    keys = sorted({key for key in raw_keys if isinstance(key, str) and key in _WRITE_RESPONSE_KEY_ALLOWLIST}) \
+        if isinstance(raw_keys, list) else []
+    raw_types = stored.get("response_value_types")
+    types = {
+        key: raw_types[key] if isinstance(raw_types, dict) and raw_types.get(key) in _WRITE_VALUE_TYPE_LABELS else "other"
+        for key in keys
+    }
+    response_type = stored.get("response_type")
+    if response_type not in _WRITE_VALUE_TYPE_LABELS:
+        response_type = None
+    return {
+        "code": code, "http_status": safe_status, "response_type": response_type,
+        "response_keys": keys, "response_value_types": types,
+    }
+
+
+def _diagnostic_json(diagnostic: dict[str, Any]) -> str:
+    return json.dumps(_diagnostic_from_journal(json.dumps(diagnostic)), sort_keys=True, separators=(",", ":"))
+
+
 class TeslaMateReader(Protocol):
     def charges(self) -> list[dict[str, Any]]: ...
     def charge_details(self, charge_id: Any) -> dict[str, Any]: ...
@@ -103,7 +228,7 @@ class SpritmonitorClient(Protocol):
     def currencies(self) -> list[dict[str, Any]]: ...
     def units(self) -> dict[str, Any]: ...
     def vehicles(self) -> list[dict[str, Any]]: ...
-    def add_fueling(self, values: dict[str, Any]) -> dict[str, Any]: ...
+    def add_fueling(self, values: dict[str, Any]) -> Any: ...
 
 
 def _validate_charge_detail_response(payload: Any, car_id: Any, charge_id: Any) -> dict[str, Any]:
@@ -166,12 +291,24 @@ class Settings:
     database_path: str
     default_driving_style: str = ""
     default_streets: str = ""
+    measurement_source: str = ""
+    include_charge_location: bool = False
+    include_charge_position: bool = False
+    gps_excluded_location_names: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
         def integer(name: str) -> int | None:
             value = os.getenv(name, "").strip()
             return int(value) if value else None
+
+        def boolean(name: str, default: str = "false") -> bool:
+            value = os.getenv(name, default).strip().lower()
+            if value == "true":
+                return True
+            if value == "false":
+                return False
+            raise SyncError(f"{name} must be 'true' or 'false'")
 
         return cls(
             teslamate_url=os.getenv("TESLAMATE_API_URL", "").rstrip("/"),
@@ -189,10 +326,18 @@ class Settings:
             database_path=os.getenv("DATABASE_PATH", "/data/sync.sqlite3"),
             default_driving_style=os.getenv("DEFAULT_DRIVING_STYLE", "").strip(),
             default_streets=os.getenv("DEFAULT_STREETS", "").strip(),
+            measurement_source=os.getenv("MEASUREMENT_SOURCE", "").strip(),
+            include_charge_location=boolean("INCLUDE_CHARGE_LOCATION"),
+            include_charge_position=boolean("INCLUDE_CHARGE_POSITION"),
+            gps_excluded_location_names=os.getenv("GPS_EXCLUDED_LOCATION_NAMES", ""),
         )
 
     def validate_read(self) -> None:
         _configured_spritmonitor_defaults(self.default_driving_style, self.default_streets)
+        _configured_measurement_source(self.measurement_source)
+        _configured_include_charge_location(self.include_charge_location)
+        _configured_include_charge_position(self.include_charge_position)
+        _configured_gps_excluded_location_names(self.gps_excluded_location_names)
         if not self.teslamate_url:
             raise SyncError("TESLAMATE_API_URL is required")
         if self.teslamate_car_id is None:
@@ -238,6 +383,39 @@ def _configured_spritmonitor_defaults(driving_style: str, streets: str) -> dict[
     if tokens:
         result["streets"] = ",".join(tokens)
     return result
+
+
+def _configured_measurement_source(source: str) -> str | None:
+    if not isinstance(source, str) or source not in {"", "vehicle"}:
+        raise SyncError("MEASUREMENT_SOURCE must be empty or 'vehicle'; wallbox attribution is unsupported")
+    return source or None
+
+
+def _configured_include_charge_location(enabled: bool) -> bool:
+    if type(enabled) is not bool:
+        raise SyncError("INCLUDE_CHARGE_LOCATION must be true or false")
+    return enabled
+
+
+def _configured_include_charge_position(enabled: bool) -> bool:
+    if type(enabled) is not bool:
+        raise SyncError("INCLUDE_CHARGE_POSITION must be true or false")
+    return enabled
+
+
+def _configured_gps_excluded_location_names(names: str) -> tuple[str, ...]:
+    if not isinstance(names, str):
+        raise SyncError("GPS_EXCLUDED_LOCATION_NAMES must be a comma-separated list of local geofence names")
+    if not names.strip():
+        return ()
+    entries = names.split(",")
+    normalized = []
+    for entry in entries:
+        value = " ".join(entry.split()).casefold()
+        if not value:
+            raise SyncError("GPS_EXCLUDED_LOCATION_NAMES contains an empty geofence name")
+        normalized.append(value)
+    return tuple(dict.fromkeys(normalized))
 
 
 class TeslaMateApi:
@@ -424,7 +602,7 @@ class SpritmonitorApi:
             raise SyncError("Spritmonitor /vehicles.json response did not match the official vehicle schema")
         return payload
 
-    def add_fueling(self, values: dict[str, Any]) -> dict[str, Any]:
+    def add_fueling(self, values: dict[str, Any]) -> SpritmonitorWriteSuccess:
         price = _as_number(values.get("price"))
         if price is None or price < 0:
             raise UnsafeWrite("A known, non-negative TeslaMate total cost is required for writes")
@@ -435,15 +613,33 @@ class SpritmonitorApi:
             raise UnsafeWrite("Spritmonitor price type must explicitly be 0 (total price)")
         url = f"{self.base_url}/vehicle/{self.vehicle_id}/tank/{values.pop('tank_id')}/fueling.json"
         # No retries: Spritmonitor's mutation endpoint is GET and has no idempotency key.
-        response = self.session.get(url, params=values, headers=self.headers,
-                                    timeout=(5, 30), allow_redirects=False)
-        _raise_for_status_without_redirects(response)
-        payload = response.json()
-        if not isinstance(payload, dict) or "errors" not in payload:
-            raise SyncError("Spritmonitor write outcome is ambiguous (missing errors field)")
-        if payload.get("errors") != 0:
-            raise SyncError(f"Spritmonitor rejected the entry: {payload.get('errormessages', {})}")
-        return payload
+        try:
+            response = self.session.get(url, params=values, headers=self.headers,
+                                        timeout=(5, 30), allow_redirects=False)
+        except (requests.Timeout, TimeoutError):
+            raise SpritmonitorWriteOutcome(
+                "unknown", _write_response_diagnostic("transport_timeout", None),
+            ) from None
+        except Exception:
+            raise SpritmonitorWriteOutcome(
+                "unknown", _write_response_diagnostic("transport_error", None),
+            ) from None
+        status = getattr(response, "status_code", None)
+        if type(status) is not int or not 100 <= status <= 599:
+            raise SpritmonitorWriteOutcome(
+                "unknown", _write_response_diagnostic("invalid_http_status", None),
+            )
+        try:
+            payload = response.json()
+        except Exception:
+            payload = None
+            invalid_json = True
+        else:
+            invalid_json = False
+        outcome, diagnostic = _classify_write_response(payload, status, invalid_json=invalid_json)
+        if outcome != "succeeded":
+            raise SpritmonitorWriteOutcome(outcome, diagnostic)
+        return SpritmonitorWriteSuccess(diagnostic)
 
 
 class StateStore:
@@ -523,6 +719,7 @@ class StateStore:
             if not row:
                 return None
             result = dict(row)
+            result["diagnostic"] = _diagnostic_from_journal(result.pop("detail", None))
             if result["snapshot_charge_ids"]:
                 result["snapshot_charge_ids"] = json.loads(result["snapshot_charge_ids"])
             return result
@@ -593,6 +790,12 @@ def _charge_end_percent(charge: dict[str, Any]) -> int | None:
     value = details.get("end_battery_level") if isinstance(details, dict) else None
     # TeslaMateApi's charge-list SQL selects end_battery_level directly (no COALESCE).
     # Keep an actual 0% reading; null/missing and out-of-range values are not proposals.
+    return value if type(value) is int and 0 <= value <= 100 else None
+
+
+def _charge_start_percent(charge: dict[str, Any]) -> int | None:
+    details = charge.get("battery_details")
+    value = details.get("start_battery_level") if isinstance(details, dict) else None
     return value if type(value) is int and 0 <= value <= 100 else None
 
 
@@ -1045,6 +1248,16 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
         percent_input_fingerprint = hashlib.sha256(json.dumps(
             percent_inputs, separators=(",", ":"), ensure_ascii=False, default=str
         ).encode("utf-8")).hexdigest()
+        note_soc_inputs = [
+            [str(charge.get("charge_id", "")), charge.get("start_date"),
+             charge.get("battery_details", {}).get("start_battery_level")
+             if isinstance(charge.get("battery_details"), dict) else None,
+             charge.get("end_date"), _charge_end_percent(charge)]
+            for charge, *_ in entries
+        ]
+        note_soc_input_fingerprint = hashlib.sha256(json.dumps(
+            note_soc_inputs, separators=(",", ":"), ensure_ascii=False, default=str
+        ).encode("utf-8")).hexdigest()
 
         # duration_min is TeslaMate's elapsed first-to-last sample duration, not
         # continuous measured charger-on time. Sum only the per-session durations;
@@ -1197,6 +1410,13 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
                 "the API selects this field directly without COALESCE"
             ),
             "end_percent_input_fingerprint": percent_input_fingerprint,
+            "note_soc_input_fingerprint": note_soc_input_fingerprint,
+            "_charge_position_sources": [
+                {"latitude": charge.get("latitude"), "longitude": charge.get("longitude")}
+                for charge, *_ in entries
+            ],
+            "charging_power_kw": None,
+            "charging_power_reason": "Not computed until this is the earliest writable candidate and valid charge details are available.",
             "charging_duration_min": charging_duration_min,
             "charging_duration_note": charging_duration_note,
             "charging_duration_input_fingerprint": charging_duration_input_fingerprint,
@@ -1211,7 +1431,10 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
     ))
 
 
-def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, Any]:
+def _write_values(candidate: dict[str, Any], settings: Settings, *,
+                  include_position: bool = False, manual_values: bool = False) -> dict[str, Any]:
+    if type(include_position) is not bool or type(manual_values) is not bool:
+        raise UnsafeWrite("write options must be explicit booleans")
     defaults = _configured_spritmonitor_defaults(
         settings.default_driving_style, settings.default_streets,
     )
@@ -1226,7 +1449,7 @@ def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, An
     values = {
         "tank_id": settings.sm_tank_id,
         "date": datetime.strptime(candidate["date"], "%Y-%m-%d").strftime("%d.%m.%Y"),
-        "type": "notfull",
+        "type": _fueling_type(candidate.get("end_percent")),
         "odometer": candidate["odometer_km"],
         "trip": candidate["trip_km"],
         "quantity": candidate["quantity_kwh"],
@@ -1237,10 +1460,37 @@ def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, An
         "pricetype": 0,
         "currencyid": settings.sm_currency_id,
     }
+    write_note = candidate.get("manual_note" if manual_values else "proposed_note")
+    if isinstance(write_note, str):
+        values["note"] = write_note
+    include_charge_location = _configured_include_charge_location(settings.include_charge_location)
+    location = candidate.get("location")
+    if include_charge_location and isinstance(location, str) and location.strip():
+        values["location"] = location
+    include_charge_position = _configured_include_charge_position(settings.include_charge_position)
+    excluded_names = _configured_gps_excluded_location_names(settings.gps_excluded_location_names)
+    position = candidate.get("position")
+    if include_position:
+        if not include_charge_position:
+            raise UnsafeWrite("GPS position sending is disabled for this installation")
+        if not excluded_names:
+            raise UnsafeWrite("GPS position sending requires GPS_EXCLUDED_LOCATION_NAMES")
+        if not _valid_position_payload(position):
+            raise UnsafeWrite("candidate has no validated, privacy-checked GPS position to send")
+        values["position"] = position
     if "streets" in defaults:
         values["streets"] = defaults["streets"]
     if candidate.get("charge_type") in {"ac", "dc"}:
-        values["charge_info"] = candidate["charge_type"]
+        charge_info = [candidate["charge_type"]]
+    else:
+        charge_info = []
+    if candidate.get("measurement_source") == "vehicle" and not manual_values:
+        charge_info.append("source_vehicle")
+    if charge_info:
+        values["charge_info"] = ",".join(dict.fromkeys(charge_info))
+    charging_power = _as_number(candidate.get("charging_power_kw"))
+    if charging_power is not None and charging_power > 0:
+        values["charging_power"] = float(charging_power)
     percent = candidate.get("end_percent")
     if type(percent) is int and 0 <= percent <= 100:
         values["percent"] = percent
@@ -1248,6 +1498,126 @@ def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, An
     if type(duration) is int and duration >= 0:
         values["charging_duration"] = duration
     return values
+
+
+def _fueling_type(end_percent: Any) -> str:
+    """Spritmonitor marks a fueling full only for an exact, validated 100% SoC."""
+    return "full" if type(end_percent) is int and end_percent == 100 else "notfull"
+
+
+def _entry_notes(candidate: dict[str, Any]) -> tuple[str, str]:
+    sessions = candidate.get("sessions", [])
+    start_soc = None
+    session_starts = [
+        (_explicit_charge_datetime(session.get("start_date")), session)
+        for session in sessions if isinstance(session, dict)
+    ]
+    if sessions and len(session_starts) == len(sessions) and all(timestamp is not None for timestamp, _ in session_starts):
+        first_session = min(session_starts, key=lambda item: item[0])[1]
+        start_soc = _charge_start_percent(first_session)
+    end_soc = candidate.get("end_percent")
+    if type(end_soc) is not int or not 0 <= end_soc <= 100:
+        end_soc = None
+    battery = (f"battery {start_soc}% → {end_soc}%"
+               if start_soc is not None and end_soc is not None
+               else "battery percentages unavailable")
+    prefix = f"Added by TeslaMate-Spritmonitor Sync | {battery}"
+    return (
+        f"{prefix} | estimated used energy",
+        f"{prefix} | energy and price totals confirmed manually",
+    )
+
+
+def _charge_location_proposal(sessions: list[dict[str, Any]], enabled: bool) -> tuple[str | None, str]:
+    if not enabled:
+        return None, "Omitted because INCLUDE_CHARGE_LOCATION is false (the privacy-preserving default)."
+    addresses = [session.get("address") for session in sessions]
+    if not addresses or any(not isinstance(address, str) or not address.strip() for address in addresses):
+        return None, "Omitted because every session must have a non-empty TeslaMateApi address."
+    normalized = [_normalize_location_name(address) for address in addresses]
+    if len(set(normalized)) != 1:
+        return None, "Omitted because session addresses differ; a single group location is ambiguous."
+    return addresses[0], (
+        "Proposed from the unchanged first TeslaMateApi address; all session addresses match after "
+        "case-insensitive whitespace normalization."
+    )
+
+
+def _normalize_location_name(value: str) -> str:
+    return " ".join(value.split()).casefold()
+
+
+def _coordinate_decimal(value: Any, minimum: Decimal, maximum: Decimal) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        coordinate = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    if not coordinate.is_finite() or coordinate == 0 or not minimum <= coordinate <= maximum:
+        return None
+    return coordinate
+
+
+def _valid_position_payload(value: Any) -> bool:
+    if not isinstance(value, str) or value.count(",") != 1:
+        return False
+    latitude, longitude = value.split(",")
+    return (
+        _coordinate_decimal_from_text(latitude, Decimal("-90"), Decimal("90")) is not None
+        and _coordinate_decimal_from_text(longitude, Decimal("-180"), Decimal("180")) is not None
+    )
+
+
+def _coordinate_decimal_from_text(value: str, minimum: Decimal, maximum: Decimal) -> Decimal | None:
+    try:
+        coordinate = Decimal(value)
+    except (InvalidOperation, ValueError):
+        return None
+    if not coordinate.is_finite() or coordinate == 0 or not minimum <= coordinate <= maximum:
+        return None
+    return coordinate
+
+
+def _charge_position_proposal(sessions: list[dict[str, Any]], position_sources: list[Any], enabled: bool,
+                              excluded_names: tuple[str, ...]
+                              ) -> tuple[str | None, str, str | None]:
+    if not enabled:
+        return None, "Omitted because INCLUDE_CHARGE_POSITION is false (the privacy-preserving default).", None
+    if not excluded_names:
+        return None, "Omitted because GPS_EXCLUDED_LOCATION_NAMES must contain a local geofence name.", None
+    if not sessions or len(sessions) != len(position_sources):
+        return None, "Omitted because complete TeslaMate location and coordinate data is unavailable.", None
+
+    names: list[str] = []
+    for session in sessions:
+        address = session.get("address")
+        normalized = _normalize_location_name(address) if isinstance(address, str) else ""
+        if not normalized:
+            return None, "Omitted because every session needs a known, non-empty TeslaMate geofence/address name.", None
+        names.append(normalized)
+    if len(set(names)) != 1:
+        return None, "Omitted because session geofence/address names differ.", None
+    if names[0] in excluded_names:
+        return None, "Omitted because the normalized geofence/address matches a locally excluded location.", None
+
+    coordinate_pairs: list[tuple[Decimal, Decimal]] = []
+    for position in position_sources:
+        if not isinstance(position, dict):
+            return None, "Omitted because complete valid coordinates are unavailable under the local privacy policy.", None
+        latitude = _coordinate_decimal(position.get("latitude"), Decimal("-90"), Decimal("90"))
+        longitude = _coordinate_decimal(position.get("longitude"), Decimal("-180"), Decimal("180"))
+        if latitude is None or longitude is None:
+            return None, "Omitted because complete valid coordinates are unavailable under the local privacy policy.", None
+        coordinate_pairs.append((latitude, longitude))
+    if any(pair != coordinate_pairs[0] for pair in coordinate_pairs[1:]):
+        return None, "Omitted because complete valid coordinates are unavailable under the local privacy policy.", None
+    latitude, longitude = coordinate_pairs[0]
+    output = f"{format(latitude.normalize(), 'f')},{format(longitude.normalize(), 'f')}"
+    return output, (
+        "Proposed only after all session names and exact valid coordinates passed the local exclusion policy; "
+        "each write requires explicit include_position=true confirmation."
+    ), sessions[0].get("address")
 
 
 def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
@@ -1279,8 +1649,27 @@ def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
         "charge_type_input_fingerprint": candidate.get("charge_type_input_fingerprint"),
         "end_percent": candidate.get("end_percent"),
         "end_percent_input_fingerprint": candidate.get("end_percent_input_fingerprint"),
+        "note_soc_input_fingerprint": candidate.get("note_soc_input_fingerprint"),
+        "fueling_type": candidate.get("fueling_type"),
+        "proposed_note": candidate.get("proposed_note"),
+        "manual_note": candidate.get("manual_note"),
+        "manual_measurement_source": candidate.get("manual_measurement_source"),
         "charging_duration_min": candidate.get("charging_duration_min"),
         "charging_duration_input_fingerprint": candidate.get("charging_duration_input_fingerprint"),
+        "charging_power_kw": candidate.get("charging_power_kw"),
+        "charging_power_reason": candidate.get("charging_power_reason"),
+        "measurement_source": candidate.get("measurement_source"),
+        "location": candidate.get("location"),
+        "location_reason": candidate.get("location_reason"),
+        "include_charge_location": settings.include_charge_location,
+        "position": candidate.get("position"),
+        "position_reason": candidate.get("position_reason"),
+        "position_context": candidate.get("position_context"),
+        "include_charge_position": settings.include_charge_position,
+        "gps_excluded_location_names": _configured_gps_excluded_location_names(
+            settings.gps_excluded_location_names,
+        ),
+        "gps_excluded_location_names_raw": settings.gps_excluded_location_names,
         "source_currency": settings.teslamate_cost_currency,
         "destination": {
             "sm_url": settings.sm_url,
@@ -1288,6 +1677,15 @@ def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
             "currency_id": settings.sm_currency_id,
         },
         "write_values": _write_values(candidate, settings),
+        "write_values_with_position_confirmation": (
+            _write_values(candidate, settings, include_position=True)
+            if candidate.get("position") is not None else None
+        ),
+        "manual_write_values": _write_values(candidate, settings, manual_values=True),
+        "manual_write_values_with_position_confirmation": (
+            _write_values(candidate, settings, include_position=True, manual_values=True)
+            if candidate.get("position") is not None else None
+        ),
     }
     encoded = json.dumps(confirmed_content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -1326,10 +1724,33 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
     write_defaults = _configured_spritmonitor_defaults(
         settings.default_driving_style, settings.default_streets,
     )
+    measurement_source = _configured_measurement_source(settings.measurement_source)
+    include_charge_location = _configured_include_charge_location(settings.include_charge_location)
+    include_charge_position = _configured_include_charge_position(settings.include_charge_position)
+    excluded_position_names = _configured_gps_excluded_location_names(settings.gps_excluded_location_names)
     if not currency_configured:
         warnings.append("Set TESLAMATE_COST_CURRENCY and SPRITMONITOR_CURRENCY_ID explicitly; currency is never inferred.")
     elif not currency_verified:
         warnings.append(currency_error or "Configured cost currency could not be verified against Spritmonitor /currencies.json.")
+    if measurement_source == "vehicle":
+        warnings.append(
+            "MEASUREMENT_SOURCE=vehicle labels the estimate source as the vehicle; TeslaMate charge_energy_used may include charging losses, "
+            "while Spritmonitor defines source_vehicle as excluding losses. This distinction is not verified by the source data."
+        )
+    if include_charge_location:
+        warnings.append(
+            "INCLUDE_CHARGE_LOCATION=true opts in to sharing an unmodified TeslaMateApi address with Spritmonitor; "
+            "addresses may identify private locations, and GPS position, station name, country, and note are never used for location."
+        )
+    if include_charge_position:
+        warnings.append(
+            "INCLUDE_CHARGE_POSITION=true proposes TeslaMate GPS coordinates only when every grouped session has a known matching address and exact valid coordinates not on the local exclusion list. "
+            "Every write carrying GPS also requires a separate explicit include_position=true decision. A reverse-geocoded or absent/renamed address may still represent Home, so the local list is not an absolute home-location guarantee."
+        )
+        if not excluded_position_names:
+            warnings.append(
+                "No coordinates are proposed because GPS_EXCLUDED_LOCATION_NAMES is empty; add local exclusion names before enabling GPS sharing."
+            )
     boundary = None
     if latest:
         fueling, day, odo = latest
@@ -1412,6 +1833,15 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         group["trailer"] = trailer_used
         group["attributes"] = [value for value in [tire, "trailer" if trailer_used is True else None] if value]
         group["write_defaults"] = dict(write_defaults)
+        group["measurement_source"] = measurement_source
+        group["manual_measurement_source"] = None
+        group["location"], group["location_reason"] = _charge_location_proposal(
+            group.get("sessions", []), include_charge_location,
+        )
+        position_sources = group.pop("_charge_position_sources", [])
+        group["position"], group["position_reason"], group["position_context"] = _charge_position_proposal(
+            group.get("sessions", []), position_sources, include_charge_position, excluded_position_names,
+        )
         group["price_currency"] = settings.teslamate_cost_currency or None
         group["price_currency_id"] = settings.sm_currency_id
         group["price_currency_verified"] = bool(currency_verified and currency_configured)
@@ -1484,7 +1914,7 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         journal = store.write_status(group["candidate_id"])
         if journal:
             reasons.append(f"write previously attempted; journal status is {journal['status']} and it will not be retried")
-            group["write_status"] = journal
+            group["write_status"] = {"status": journal["status"], "diagnostic": journal["diagnostic"]}
             previous_ids = set(journal.get("snapshot_charge_ids") or [])
             current_ids = set(group["charge_ids"])
             previous_quantity = journal.get("snapshot_quantity")
@@ -1511,6 +1941,8 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         )
         group["status"] = "eligible_for_explicit_write" if not reasons else "review_required"
         group["reasons"] = reasons
+        group["fueling_type"] = _fueling_type(group.get("end_percent"))
+        group["proposed_note"], group["manual_note"] = _entry_notes(group)
         group["write_fingerprint"] = _write_fingerprint(group, settings)
         # Historical and boundary groups already represented by Spritmonitor do not
         # block new work. An unresolved candidate after that boundary must block later
@@ -1521,6 +1953,9 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
     return {
         "mode": "read_only_preview",
         "write_defaults": write_defaults,
+        "measurement_source": measurement_source,
+        "include_charge_location": include_charge_location,
+        "include_charge_position": include_charge_position,
         "cost_contract": {
             "source": "TeslaMate charge cost",
             "aggregation": "sum every completed session at the rounded odometer; no partial sums",
@@ -1551,6 +1986,34 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
             "gaps": "excluded; inter-session idle time is never counted",
             "invalid_group_duration": None,
         },
+        "charging_power_contract": {
+            "source_field": "charge_details[].charger_details.charger_power",
+            "method": "timestamps are normalized to UTC instants; only consecutive original intervals with two positive endpoint samples are used, weighting the right sample; session estimates are merged by valid measured duration",
+            "quality_policy": "each session needs at least 3 unique positive samples used by at least 2 valid intervals, at least 90% of full-session duration covered by valid intervals, and no adjacent-sample or unobserved-edge interval above 300 seconds",
+            "missing_samples": "zero/None samples are unavailable, never treated as physical zero; intervals are not bridged, and a contiguous unavailable outage above 300 seconds invalidates the session",
+            "session_policy": "reject invalid/out-of-interval timestamps, duplicate charge IDs/timestamps, and overlapping sessions; never count pauses between sessions",
+            "invalid_group_power": None,
+            "limitation": "conservative application policy; not an official TeslaMate metric or guarantee of charger-on coverage",
+        },
+        "measurement_source_contract": {
+            "configuration": "MEASUREMENT_SOURCE; empty by default, optional vehicle attribution",
+            "allowed_values": [None, "vehicle"],
+            "warning": "TeslaMate charge_energy_used is an estimate and may include losses, while Spritmonitor defines source_vehicle as excluding losses; no wallbox source is inferred or supported.",
+        },
+        "location_contract": {
+            "source_field": "TeslaMateApi /charges address",
+            "opt_in": include_charge_location,
+            "group_policy": "only include a non-empty address shared by every session after case-insensitive whitespace normalization; return the original first-session string unchanged",
+            "never_sources": ["position", "stationname", "country", "note"],
+            "length_policy": "do not truncate or guess a maximum length; use the source value unchanged",
+        },
+        "position_contract": {
+            "source_field": "TeslaMateApi /charges latitude and longitude",
+            "opt_in": include_charge_position,
+            "exclusion_required": bool(excluded_position_names),
+            "policy": "require a complete, consistent address/geofence and identical finite non-zero in-range coordinates for every session; never average",
+            "privacy_warning": "local name exclusion cannot guarantee protection if the upstream geofence/address is missing, renamed, or otherwise different",
+        },
         "boundary": boundary,
         "items": groups,
         "warnings": warnings,
@@ -1562,7 +2025,8 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
 def _charge_type_proposal(tm: TeslaMateReader, group: dict[str, Any], car_id: int) -> dict[str, Any]:
     """Return a cautious AC/DC proposal and a fingerprint of its upstream evidence."""
     detail_method = getattr(tm, "charge_details", None)
-    raw_results: list[Any] = []
+    evidence_results: list[Any] = []
+    detail_charges: list[dict[str, Any] | None] = []
     session_types: list[str | None] = []
     failure_reasons: list[str] = []
     if not callable(detail_method):
@@ -1571,9 +2035,26 @@ def _charge_type_proposal(tm: TeslaMateReader, group: dict[str, Any], car_id: in
         for charge_id in group.get("charge_ids", []):
             try:
                 raw = detail_method(charge_id)
-                raw_results.append(raw)
                 details_charge = _validate_charge_detail_response(raw, car_id, charge_id)
+                detail_charges.append(details_charge)
                 samples = details_charge["charge_details"]
+                evidence_results.append({
+                    "charge_id": str(charge_id),
+                    "status": "valid",
+                    "samples": [
+                        {
+                            "timestamp_utc": (
+                                timestamp.isoformat()
+                                if (timestamp := _explicit_charge_datetime(sample.get("date"))) is not None
+                                else None
+                            ),
+                            "timestamp_type": _json_type_label(sample.get("date")),
+                            "fast_charger_present": sample["fast_charger_info"]["fast_charger_present"],
+                            "charger_power": sample["charger_details"]["charger_power"],
+                        }
+                        for sample in samples
+                    ],
+                })
                 if not samples:
                     session_types.append(None)
                     failure_reasons.append(f"charge {charge_id} has no charge detail samples")
@@ -1594,12 +2075,16 @@ def _charge_type_proposal(tm: TeslaMateReader, group: dict[str, Any], car_id: in
                     continue
                 session_types.append("dc" if flags[0] is True else "ac")
             except Exception as exc:
-                raw_results.append({"charge_id": str(charge_id), "error_type": type(exc).__name__})
+                evidence_results.append({
+                    "charge_id": str(charge_id), "status": "invalid",
+                    "error_type": type(exc).__name__,
+                })
+                detail_charges.append(None)
                 session_types.append(None)
                 failure_reasons.append(f"charge {charge_id} details unavailable or invalid ({type(exc).__name__})")
 
     input_fingerprint = hashlib.sha256(json.dumps(
-        raw_results, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
+        evidence_results, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
     ).encode("utf-8")).hexdigest()
     if failure_reasons:
         charge_type = None
@@ -1616,13 +2101,127 @@ def _charge_type_proposal(tm: TeslaMateReader, group: dict[str, Any], car_id: in
             f"all sessions have strict fast_charger_present={charge_type == 'dc'} samples "
             "and at least one positive charger_power sample per session; proposal remains uncertain"
         )
+    charging_power_kw, charging_power_reason = _charging_power_proposal(group, detail_charges)
     return {
         "charge_type": charge_type,
         "charge_type_reason": reason,
         "charge_type_source": "teslamate_api_charge_details",
         "charge_type_source_uncertain": True,
         "charge_type_input_fingerprint": input_fingerprint,
+        "charging_power_kw": charging_power_kw,
+        "charging_power_reason": charging_power_reason,
     }
+
+
+def _charging_power_proposal(group: dict[str, Any], detail_charges: list[dict[str, Any] | None]
+                             ) -> tuple[float | None, str]:
+    """Return a conservative time-weighted right-sample mean under explicit quality bounds."""
+    charge_ids = [str(value) for value in group.get("charge_ids", [])]
+    sessions = group.get("sessions", [])
+    if (not charge_ids or len(charge_ids) != len(set(charge_ids))
+            or len(charge_ids) != len(sessions) or len(detail_charges) != len(charge_ids)):
+        return None, "Unavailable: session details are missing or charge IDs are duplicated."
+
+    sessions_by_id: dict[str, dict[str, Any]] = {}
+    for session in sessions:
+        charge_id = str(session.get("charge_id", ""))
+        if not charge_id or charge_id in sessions_by_id:
+            return None, "Unavailable: session identities are missing or duplicated."
+        sessions_by_id[charge_id] = session
+
+    parsed_sessions: list[tuple[datetime, datetime, str, dict[str, Any]]] = []
+    for charge_id in charge_ids:
+        session = sessions_by_id.get(charge_id)
+        if session is None:
+            return None, f"Unavailable: no session interval for charge {charge_id}."
+        start = _explicit_charge_datetime(session.get("start_date"))
+        end = _explicit_charge_datetime(session.get("end_date"))
+        if start is None or end is None or start >= end:
+            return None, f"Unavailable: charge {charge_id} needs a valid timezone-aware session interval."
+        parsed_sessions.append((start, end, charge_id, session))
+
+    chronological = sorted(parsed_sessions, key=lambda item: item[0])
+    if any(current[0] < previous[1] for previous, current in zip(chronological, chronological[1:])):
+        return None, "Unavailable: overlapping sessions make charging-power aggregation ambiguous."
+
+    weighted_power_seconds = Decimal("0")
+    covered_seconds_total = Decimal("0")
+    for (_, _, charge_id, session), details_charge in zip(parsed_sessions, detail_charges):
+        if details_charge is None:
+            return None, f"Unavailable: charge {charge_id} details are missing or invalid."
+        start = _explicit_charge_datetime(session.get("start_date"))
+        end = _explicit_charge_datetime(session.get("end_date"))
+        assert start is not None and end is not None
+        samples = details_charge.get("charge_details")
+        if not isinstance(samples, list) or len(samples) < 3:
+            return None, f"Unavailable: charge {charge_id} requires at least 3 power samples."
+
+        timed_power: list[tuple[datetime, Decimal | None]] = []
+        for sample in samples:
+            timestamp = _explicit_charge_datetime(sample.get("date")) if isinstance(sample, dict) else None
+            power_value = (sample.get("charger_details", {}).get("charger_power")
+                           if isinstance(sample, dict) and isinstance(sample.get("charger_details"), dict)
+                           else None)
+            power = _as_number(power_value)
+            if timestamp is None:
+                return None, f"Unavailable: charge {charge_id} has a missing or timezone-naive sample timestamp."
+            if power is None and power_value is not None:
+                return None, f"Unavailable: charge {charge_id} has an invalid power sample."
+            if timestamp < start or timestamp > end:
+                return None, f"Unavailable: charge {charge_id} has a sample outside its session interval."
+            # TeslaMateApi may coalesce an unavailable sensor reading to zero. Treat
+            # non-positive readings as unavailable; never interpret them as measured zero.
+            timed_power.append((timestamp, power if power is not None and power > 0 else None))
+
+        timed_power.sort(key=lambda item: item[0])
+        timestamps = [item[0] for item in timed_power]
+        if len(timestamps) < 3 or len(set(timestamps)) != len(timestamps):
+            return None, f"Unavailable: charge {charge_id} requires at least 3 strictly different timestamps."
+
+        session_seconds = Decimal(str((end - start).total_seconds()))
+        if ((timestamps[0] - start).total_seconds() > 300
+                or (end - timestamps[-1]).total_seconds() > 300):
+            return None, f"Unavailable: charge {charge_id} has an unobserved session edge above 300 seconds."
+        covered_seconds = Decimal("0")
+        session_power_seconds = Decimal("0")
+        positive_samples_used: set[int] = set()
+        valid_interval_count = 0
+        unavailable_run_seconds = Decimal("0")
+        for index, ((previous_time, previous_power), (right_time, right_power)) in enumerate(
+                zip(timed_power, timed_power[1:])):
+            interval_seconds = Decimal(str((right_time - previous_time).total_seconds()))
+            if interval_seconds <= 0:
+                return None, f"Unavailable: charge {charge_id} sample timestamps are not strictly increasing."
+            if interval_seconds > 300:
+                return None, f"Unavailable: charge {charge_id} has a sample interval above 300 seconds."
+            if previous_power is None or right_power is None:
+                unavailable_run_seconds += interval_seconds
+                if unavailable_run_seconds > 300:
+                    return None, f"Unavailable: charge {charge_id} has a contiguous unavailable-power outage above 300 seconds."
+                continue
+            unavailable_run_seconds = Decimal("0")
+            valid_interval_count += 1
+            covered_seconds += interval_seconds
+            session_power_seconds += right_power * interval_seconds
+            positive_samples_used.update((index, index + 1))
+        if len(positive_samples_used) < 3 or valid_interval_count < 2:
+            return None, f"Unavailable: charge {charge_id} needs at least 3 positive samples used in 2 valid intervals."
+        if covered_seconds / session_seconds < Decimal("0.90"):
+            return None, f"Unavailable: charge {charge_id} valid intervals cover below 90% of the full session."
+        weighted_power_seconds += session_power_seconds
+        covered_seconds_total += covered_seconds
+
+    if covered_seconds_total <= 0:
+        return None, "Unavailable: no valid measured power duration is available."
+    rounded_power = (weighted_power_seconds / covered_seconds_total).quantize(
+        Decimal("0.1"), rounding=ROUND_HALF_UP,
+    )
+    if rounded_power <= 0:
+        return None, "Unavailable: rounded mean charging power is not positive."
+    return float(rounded_power), (
+        "Validated time-weighted right-sample mean; each session met the conservative coverage policy. "
+        "This is an estimate from available samples, not an official TeslaMate metric."
+    )
 
 
 class Synchronizer:
@@ -1697,7 +2296,10 @@ class Synchronizer:
         )
 
     def write(self, candidate_id: str, fingerprint: str, confirmed: bool,
-              manual_values: dict[str, Any] | None = None) -> dict[str, Any]:
+              manual_values: dict[str, Any] | None = None,
+              include_position: bool = False) -> dict[str, Any]:
+        if type(include_position) is not bool:
+            raise UnsafeWrite("include_position must be an explicit boolean")
         if not confirmed:
             raise UnsafeWrite("confirm=true is required; writes are never triggered by preview")
         if not isinstance(fingerprint, str) or len(fingerprint) != 64:
@@ -1737,6 +2339,13 @@ class Synchronizer:
             raise UnsafeWrite("candidate is not safe to write: " + "; ".join(candidate.get("reasons", [])))
         if not hmac.compare_digest(candidate["write_fingerprint"], fingerprint):
             raise UnsafeWrite("preview content changed; review the latest preview and confirm its fingerprint")
+        if include_position:
+            if not self.settings.include_charge_position:
+                raise UnsafeWrite("GPS position sending is disabled for this installation")
+            if not _configured_gps_excluded_location_names(self.settings.gps_excluded_location_names):
+                raise UnsafeWrite("GPS position sending requires GPS_EXCLUDED_LOCATION_NAMES")
+            if not _valid_position_payload(candidate.get("position")):
+                raise UnsafeWrite("candidate has no validated, privacy-checked GPS position to send")
         if self.store.write_status(candidate_id):
             raise UnsafeWrite("this candidate has already been attempted; refusing retry")
         _, sm = self._clients()
@@ -1748,18 +2357,47 @@ class Synchronizer:
         reserved = self.store.reserve_write(candidate_id, candidate["quantity_kwh"], candidate["charge_ids"])
         if not reserved:
             raise UnsafeWrite("another request already reserved this candidate")
-        values = _write_values(candidate, self.settings)
+        values = _write_values(
+            candidate, self.settings, include_position=include_position,
+            manual_values=normalized_manual_values is not None,
+        )
         if normalized_manual_values is not None:
             values["quantity"] = normalized_manual_values["quantity_kwh"]
             values["price"] = normalized_manual_values["price"]
+            values["note"] = candidate["manual_note"]
         try:
             result = sm.add_fueling(values)
+        except SpritmonitorWriteOutcome as exc:
+            self.store.finish_write(candidate_id, exc.journal_status, _diagnostic_json(exc.diagnostic))
+            raise SyncError(str(exc)) from None
         except Exception as exc:
-            # A timeout/connection loss could mean the remote service stored the record. Never retry.
-            self.store.finish_write(candidate_id, "unknown", f"outcome uncertain: {type(exc).__name__}: {exc}")
-            raise SyncError("Spritmonitor write outcome is uncertain; candidate is locked against retry") from exc
-        self.store.finish_write(candidate_id, "succeeded", json.dumps(result, ensure_ascii=False))
-        response = {"candidate_id": candidate_id, "status": "succeeded", "result": result}
+            # Never persist exception text: requests exceptions may embed URL/query/body data.
+            code = "transport_timeout" if isinstance(exc, (requests.Timeout, TimeoutError)) else "transport_error"
+            diagnostic = _write_response_diagnostic(code, None)
+            self.store.finish_write(candidate_id, "unknown", _diagnostic_json(diagnostic))
+            raise SyncError(
+                "Spritmonitor write outcome is uncertain; this candidate is locked against retries"
+            ) from None
+        if isinstance(result, SpritmonitorWriteSuccess):
+            outcome = "succeeded"
+            diagnostic = _diagnostic_from_journal(json.dumps(result.diagnostic))
+        else:
+            outcome, diagnostic = _classify_write_response(result)
+        if outcome != "succeeded":
+            journal_status = outcome if outcome == "rejected" else "unknown"
+            self.store.finish_write(candidate_id, journal_status, _diagnostic_json(diagnostic))
+            if journal_status == "rejected":
+                raise SyncError(
+                    "Spritmonitor rejected the entry; this candidate is locked against retries"
+                )
+            raise SyncError(
+                "Spritmonitor write outcome is uncertain; this candidate is locked against retries"
+            )
+        self.store.finish_write(candidate_id, "succeeded", _diagnostic_json(diagnostic))
+        response = {
+            "candidate_id": candidate_id, "status": "succeeded", "diagnostic": diagnostic,
+            "include_position": include_position,
+        }
         if normalized_manual_values is not None:
             response["manual_values"] = normalized_manual_values
         return response

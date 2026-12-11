@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta
 from dataclasses import replace
+import json
 import sqlite3
 import secrets
 
@@ -7,7 +8,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from sync_service import (Settings, StateStore, SpritmonitorApi, SyncError, Synchronizer, TeslaMateApi,
+from sync_service import (Settings, StateStore, SpritmonitorApi, SpritmonitorWriteOutcome, SyncError, Synchronizer, TeslaMateApi,
                           StrictAllowedHostMiddleware, UnsafeWrite, build_preview, build_reconciliation,
                           make_groups, _write_values)
 
@@ -318,8 +319,8 @@ def test_manual_values_can_write_uncertain_multisession_group_with_exact_user_va
         charge(1, "2026-05-01T09:00:00+02:00", 50000, 30, energy_used=11),
         charge(2, "2026-05-01T10:00:00+02:00", 50000, 40, energy_used=12),
     ]
-    rows[0]["address"] = "Home"
-    rows[1]["address"] = "Home"
+    rows[0]["address"] = "Residence Geofence"
+    rows[1]["address"] = "Residence Geofence"
     sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
     sync = Synchronizer(cfg, store, FakeTeslaMate(rows), sm)
 
@@ -328,7 +329,7 @@ def test_manual_values_can_write_uncertain_multisession_group_with_exact_user_va
     assert item["manual_review_reasons"] == ["multi_session_overlap"]
     assert item["sessions"][0] == {
         "charge_id": "1", "start_date": "2026-05-01T09:00:00+02:00",
-        "end_date": "2026-05-01T11:00:00+02:00", "address": "Home",
+        "end_date": "2026-05-01T11:00:00+02:00", "address": "Residence Geofence",
         "charge_energy_used": 11, "charge_energy_added": 30, "cost": "10.00",
         "battery_details": None, "duration_min": None,
         "energy_used_uncertain": False, "cost_uncertain": False, "overlap_uncertain": True,
@@ -346,6 +347,97 @@ def test_manual_values_can_write_uncertain_multisession_group_with_exact_user_va
     assert "streets" not in sent
     assert result["manual_values"] == {"quantity_kwh": "19.375", "price": "7.25"}
     assert store.write_status(item["candidate_id"])["status"] == "succeeded"
+
+
+def test_manual_write_uses_manual_note_and_note_fingerprint_binds_soc_inputs(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    first = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    second = charge(2, "2026-05-01T12:00:00+02:00", 50000, 11)
+    first["battery_details"] = {"start_battery_level": 31, "end_battery_level": 40}
+    second["battery_details"] = {"start_battery_level": 40, "end_battery_level": 57}
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([second, first]), sm)
+
+    item = sync.preview()["items"][0]
+    assert item["proposed_note"] == (
+        "Added by TeslaMate-Spritmonitor Sync | battery 31% → 57% | estimated used energy"
+    )
+    assert item["manual_note"] == (
+        "Added by TeslaMate-Spritmonitor Sync | battery 31% → 57% | energy and price totals confirmed manually"
+    )
+    original_fingerprint = item["write_fingerprint"]
+    first["battery_details"]["start_battery_level"] = 32
+    changed = sync.preview()["items"][0]
+    assert changed["write_fingerprint"] != original_fingerprint
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(item["candidate_id"], original_fingerprint, True, {
+            "quantity_kwh": 22, "price": 10, "confirmed": True,
+        })
+    assert sm.writes == []
+
+    sync.write(changed["candidate_id"], changed["write_fingerprint"], True, {
+        "quantity_kwh": 22, "price": 10, "confirmed": True,
+    })
+    sent = sm.writes[0]
+    assert sent["note"] == changed["manual_note"]
+    assert "energy and price totals confirmed manually" in sent["note"]
+    assert "estimated used energy" not in sent["note"]
+    assert "1" not in sent["note"] and "Residence Geofence" not in sent["note"]
+
+
+@pytest.mark.parametrize(("start_soc", "end_soc"), [
+    (None, 57), (31, None), ("31", 57), (31, 101), (31.0, 57),
+])
+def test_entry_notes_omit_soc_percentages_unless_both_are_valid_integers(tmp_path, start_soc, end_soc):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row["battery_details"] = {"start_battery_level": start_soc, "end_battery_level": end_soc}
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMate([row]), sm).preview()["items"][0]
+
+    assert "battery percentages unavailable" in item["proposed_note"]
+    assert "battery percentages unavailable" in item["manual_note"]
+    assert "estimated used energy" in item["proposed_note"]
+    assert "energy and price totals confirmed manually" in item["manual_note"]
+
+
+def test_entry_note_soc_uses_utc_order_across_dst_fold_and_fails_closed_for_naive_starts(tmp_path):
+    cfg = replace(settings(tmp_path), timezone="Europe/Berlin")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 10, 25), False)
+    first_in_time = charge(
+        1, "2026-10-25T02:50:00+02:00", 50000, 10,
+        end="2026-10-25T03:00:00+02:00",
+    )
+    later_in_time = charge(
+        2, "2026-10-25T02:10:00+01:00", 50000, 10,
+        end="2026-10-25T02:20:00+01:00",
+    )
+    first_in_time["battery_details"] = {"start_battery_level": 31, "end_battery_level": 50}
+    later_in_time["battery_details"] = {"start_battery_level": 42, "end_battery_level": 57}
+    sm = FakeSpritmonitor([{"id": 8, "date": "24.10.2026", "odometer": 49900}])
+
+    item = Synchronizer(
+        cfg, store, FakeTeslaMate([later_in_time, first_in_time]), sm,
+    ).preview()["items"][0]
+
+    assert "battery 31% → 57%" in item["proposed_note"]
+
+    naive = charge(3, "2026-10-25T02:50:00", 50100, 10,
+                   end="2026-10-25T03:00:00+01:00")
+    naive["battery_details"] = {"start_battery_level": 24, "end_battery_level": 45}
+    store.set_trailer_day(date(2026, 10, 25), False)
+    sm2 = FakeSpritmonitor([{"id": 9, "date": "24.10.2026", "odometer": 50000}])
+    naive_item = Synchronizer(cfg, store, FakeTeslaMate([naive]), sm2).preview()["items"][0]
+    assert "battery percentages unavailable" in naive_item["proposed_note"]
 
 
 def test_manual_group_write_uses_latest_soc_and_safe_sum_duration(tmp_path):
@@ -582,13 +674,34 @@ def charge_detail(charge_id, *, car_id=1, samples=None):
             "charge": {
                 "charge_id": charge_id,
                 "charge_details": [
-                    {"fast_charger_info": {"fast_charger_present": fast},
-                     "charger_details": {"charger_power": power}}
-                    for fast, power in samples
+                    {
+                        "fast_charger_info": {"fast_charger_present": sample[0]},
+                        "charger_details": {"charger_power": sample[1]},
+                        **({"date": sample[2]} if len(sample) > 2 else {}),
+                    }
+                    for sample in samples
                 ],
             },
         }
     }
+
+
+def dated_charge_detail(charge_id, samples, *, car_id=1, fast=False):
+    return charge_detail(
+        charge_id,
+        car_id=car_id,
+        samples=[(fast, power, timestamp) for timestamp, power in samples],
+    )
+
+
+def power_detail_from_offsets(charge_id, start, power_points, *, fast=False):
+    start_dt = datetime.fromisoformat(start)
+    return dated_charge_detail(
+        charge_id,
+        [( (start_dt + timedelta(seconds=offset)).isoformat(), power)
+         for offset, power in power_points],
+        fast=fast,
+    )
 
 
 class FakeSpritmonitor:
@@ -623,6 +736,27 @@ class FakeSpritmonitor:
         return {"errors": 0, "id": 12}
 
 
+class FakeSpritmonitorWithResponse(FakeSpritmonitor):
+    def __init__(self, response, **kwargs):
+        super().__init__(**kwargs)
+        self.response = response
+
+    def add_fueling(self, values):
+        self.writes.append(values.copy())
+        if isinstance(self.response, Exception):
+            raise self.response
+        return self.response
+
+
+def make_write_sync(tmp_path, sm):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)])
+    return Synchronizer(cfg, store, tm, sm), store
+
+
 def test_write_requires_explicit_confirmation_and_locks_uncertain_attempt(tmp_path):
     cfg = settings(tmp_path)
     store = StateStore(cfg.database_path)
@@ -641,6 +775,7 @@ def test_write_requires_explicit_confirmation_and_locks_uncertain_attempt(tmp_pa
         sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
     assert len(sm.writes) == 1
     assert store.write_status(candidate["candidate_id"])["status"] == "unknown"
+    assert store.write_status(candidate["candidate_id"])["diagnostic"]["code"] == "transport_timeout"
     with pytest.raises(UnsafeWrite, match="already been attempted"):
         sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
     assert len(sm.writes) == 1
@@ -671,6 +806,229 @@ def test_preview_cost_is_sent_as_total_price_with_explicit_currency_and_kwh_fiel
     assert sent["currencyid"] == 0
     assert "drivingstyle" not in sent
     assert "streets" not in sent
+
+
+def test_documented_write_success_returns_and_journals_only_safe_diagnostic(tmp_path):
+    response_body = {
+        "errors": 0, "id": "remote-id-secret", "note": "private note",
+        "token": "secret-token", "url": "https://private.invalid/path",
+    }
+    sm = FakeSpritmonitorWithResponse(response_body, fuelings=[
+        {"id": 8, "date": "30.04.2026", "odometer": 49900},
+    ])
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+
+    result = sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    expected = {
+        "code": "confirmed_success", "http_status": None, "response_type": "object",
+        "response_keys": ["errors", "id"],
+        "response_value_types": {"errors": "integer", "id": "string"},
+    }
+    assert result["diagnostic"] == expected
+    assert store.write_status(item["candidate_id"])["diagnostic"] == expected
+    assert "result" not in result
+    assert "remote-id-secret" not in json.dumps(result)
+    assert "private note" not in json.dumps(result)
+    assert "secret-token" not in json.dumps(result)
+    assert "private.invalid" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(("body", "expected_status", "expected_code", "safe_keys", "safe_types"), [
+    ({"message": "sensitive", "note": "private note", "id": "remote-id", "url": "https://secret",
+      "dynamic_private_field": "must not expose"},
+     "unknown", "response_missing_errors", ["id", "message"], {"id": "string", "message": "string"}),
+    ([{"errors": 0, "id": "remote-id"}], "unknown", "response_not_object", [], {}),
+    ({"errors": False, "id": "remote-id"}, "unknown", "response_invalid_errors_type",
+     ["errors", "id"], {"errors": "boolean", "id": "string"}),
+    ({"errors": "0", "note": "private note"}, "unknown", "response_invalid_errors_type",
+     ["errors"], {"errors": "string"}),
+    ({"errors": -1}, "unknown", "response_invalid_errors_value", ["errors"], {"errors": "integer"}),
+    ({"errors": 2, "errormessages": {"note": "private note", "id": "remote-id"},
+     "token": "secret-token", "url": "https://secret", "dynamic_private_field": "must not expose"},
+     "rejected", "documented_rejection", ["errormessages", "errors"],
+     {"errors": "integer", "errormessages": "object"}),
+    ({"id": 7, "success": False, "status": 500, "result": {}, "data": [], "error": None,
+      "message": "private message", "code": "failure", "dynamic_private_field": "hidden"},
+     "unknown", "response_missing_errors",
+     ["code", "data", "error", "id", "message", "result", "status", "success"],
+     {"code": "string", "data": "array", "error": "null", "id": "integer", "message": "string",
+      "result": "object", "status": "integer", "success": "boolean"}),
+])
+def test_unknown_and_documented_rejected_write_responses_are_sanitized_and_locked(
+        tmp_path, body, expected_status, expected_code, safe_keys, safe_types):
+    sm = FakeSpritmonitorWithResponse(body, fuelings=[
+        {"id": 8, "date": "30.04.2026", "odometer": 49900},
+    ])
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+
+    message = "rejected the entry" if expected_status == "rejected" else "outcome is uncertain"
+    with pytest.raises(SyncError, match=message):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    journal = store.write_status(item["candidate_id"])
+    assert journal["status"] == expected_status
+    diagnostic = journal["diagnostic"]
+    assert diagnostic["code"] == expected_code
+    assert diagnostic["http_status"] is None
+    assert diagnostic["response_type"] == ("array" if isinstance(body, list) else "object")
+    assert diagnostic["response_keys"] == safe_keys
+    assert diagnostic["response_value_types"] == safe_types
+    safe_json = json.dumps(diagnostic)
+    for secret in ("sensitive", "private note", "remote-id", "secret-token", "https://secret",
+                   "dynamic_private_field", "must not expose", "private message"):
+        assert secret not in safe_json
+    assert sm.writes and len(sm.writes) == 1
+
+    with pytest.raises(UnsafeWrite, match="already been attempted"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert len(sm.writes) == 1
+
+
+def test_timeout_diagnostic_is_safe_and_preview_never_exposes_old_raw_journal_detail(tmp_path):
+    sm = FakeSpritmonitorWithResponse(
+        TimeoutError("https://sensitive.invalid/?note=private&token=secret"),
+        fuelings=[{"id": 8, "date": "30.04.2026", "odometer": 49900}],
+    )
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+    with pytest.raises(SyncError, match="outcome is uncertain"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    journal = store.write_status(item["candidate_id"])
+    assert journal["diagnostic"]["code"] == "transport_timeout"
+    assert journal["diagnostic"]["http_status"] is None
+    assert "sensitive.invalid" not in json.dumps(journal)
+    assert "private" not in json.dumps(journal)
+    assert "secret" not in json.dumps(journal)
+
+    # Simulate a legacy raw journal row. Preview hides its old detail without rewriting it.
+    raw_legacy_detail = "old URL=https://legacy.invalid/?note=legacy-private token=legacy-secret"
+    store.finish_write(item["candidate_id"], "unknown", raw_legacy_detail)
+    preview_item = sync.preview()["items"][0]
+    assert preview_item["write_status"]["diagnostic"]["code"] == "legacy_unknown"
+    assert "detail" not in preview_item["write_status"]
+    assert raw_legacy_detail not in json.dumps(preview_item)
+    with store._connect() as db:
+        saved = db.execute("SELECT detail FROM writes WHERE candidate_id=?", (item["candidate_id"],)).fetchone()[0]
+    assert saved == raw_legacy_detail
+
+
+def test_http_error_diagnostic_is_persisted_safely_and_timeout_exception_text_is_discarded(tmp_path):
+    http_diagnostic = {
+        "code": "http_error", "http_status": 503, "response_type": None,
+        "response_keys": ["errors"], "response_value_types": {"errors": "integer"},
+    }
+    sm = FakeSpritmonitorWithResponse(
+        SpritmonitorWriteOutcome("unknown", http_diagnostic),
+        fuelings=[{"id": 8, "date": "30.04.2026", "odometer": 49900}],
+    )
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+    with pytest.raises(SyncError, match="outcome is uncertain"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert store.write_status(item["candidate_id"])["diagnostic"] == http_diagnostic
+    assert len(sm.writes) == 1
+
+    timeout_session = RecordingSession(
+        lambda _url, _kwargs: (_ for _ in ()).throw(
+            TimeoutError("https://sensitive.invalid/?note=private&token=secret")
+        ),
+    )
+    timeout_api = SpritmonitorApi(
+        "https://spritmonitor", 7, "token", "app", timeout_session,
+    )
+    with pytest.raises(SpritmonitorWriteOutcome) as timeout:
+        timeout_api.add_fueling({
+            "tank_id": 2, "date": "25.01.2019", "type": "notfull", "odometer": 100100,
+            "trip": 100, "quantity": 12.5, "quantityunitid": 5, "fuelsortid": 19,
+            "attributes": "wintertires", "price": "2.50", "pricetype": 0, "currencyid": 0,
+        })
+    assert timeout.value.journal_status == "unknown"
+    assert timeout.value.diagnostic["code"] == "transport_timeout"
+    assert "sensitive.invalid" not in str(timeout.value)
+    assert "private" not in json.dumps(timeout.value.diagnostic)
+
+
+def test_spritmonitor_http_write_errors_are_unknown_with_sanitized_schema_metadata():
+    secret_payload = {
+        "errors": 0, "errormessages": {"note": "private note"}, "id": "remote-id",
+        "url": "https://sensitive.invalid/secret", "token": "sensitive-token",
+    }
+    session = RecordingSession(lambda _url, _kwargs: secret_payload, status_code=503)
+    client = SpritmonitorApi("https://spritmonitor", 7, "secret", "app", session)
+
+    with pytest.raises(SpritmonitorWriteOutcome) as failure:
+        client.add_fueling({
+            "tank_id": 2, "date": "25.01.2019", "type": "notfull", "odometer": 100100,
+            "trip": 100, "quantity": 12.5, "quantityunitid": 5, "fuelsortid": 19,
+            "attributes": "wintertires", "price": "2.50", "pricetype": 0, "currencyid": 0,
+        })
+
+    diagnostic = failure.value.diagnostic
+    assert failure.value.journal_status == "unknown"
+    assert diagnostic == {
+        "code": "http_error", "http_status": 503, "response_type": "object",
+        "response_keys": ["errormessages", "errors", "id"],
+        "response_value_types": {"errors": "integer", "errormessages": "object", "id": "string"},
+    }
+    assert "sensitive.invalid" not in str(failure.value)
+    assert "private note" not in json.dumps(diagnostic)
+    assert "remote-id" not in json.dumps(diagnostic)
+    assert session.calls[0][1]["allow_redirects"] is False
+
+
+@pytest.mark.parametrize(("soc", "expected_type"), [
+    (100, "full"), (99, "notfull"), (0, "notfull"),
+    (None, "notfull"), ("invalid", "notfull"),
+])
+def test_preview_fueling_type_matches_normal_write_payload(tmp_path, soc, expected_type):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row["battery_details"] = {"end_battery_level": soc}
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([row]), sm)
+
+    item = sync.preview()["items"][0]
+    assert item["fueling_type"] == expected_type
+    sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    assert sm.writes[0]["type"] == item["fueling_type"] == expected_type
+
+
+def test_manual_values_keep_soc_and_fueling_type_from_preview_and_fingerprint_binds_payload(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    first = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    second = charge(2, "2026-05-01T12:00:00+02:00", 50000, 11)
+    first["battery_details"] = {"end_battery_level": 40}
+    second["battery_details"] = {"end_battery_level": 100}
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([first, second]), sm)
+
+    item = sync.preview()["items"][0]
+    assert item["manual_review_eligible"] is True
+    assert item["fueling_type"] == "full"
+    fingerprint = item["write_fingerprint"]
+    second["battery_details"]["end_battery_level"] = 99
+    changed = sync.preview()["items"][0]
+    assert changed["fueling_type"] == "notfull"
+    assert changed["write_fingerprint"] != fingerprint
+
+    sync.write(changed["candidate_id"], changed["write_fingerprint"], True, {
+        "quantity_kwh": 123.45, "price": 6.78, "confirmed": True,
+    })
+    sent = sm.writes[0]
+    assert sent["type"] == changed["fueling_type"] == "notfull"
+    assert sent["percent"] == 99
+    assert sent["quantity"] == "123.45"
+    assert sent["price"] == "6.78"
 
 
 def test_optional_new_entry_driving_and_streets_defaults_are_previewed_and_sent(tmp_path):
@@ -736,6 +1094,592 @@ def test_optional_defaults_load_from_environment(monkeypatch):
 
     assert cfg.default_driving_style == "slow"
     assert cfg.default_streets == "autobahn,city"
+
+
+def test_measurement_source_loads_from_environment_and_defaults_empty(monkeypatch):
+    monkeypatch.delenv("MEASUREMENT_SOURCE", raising=False)
+    assert Settings.from_env().measurement_source == ""
+    monkeypatch.setenv("MEASUREMENT_SOURCE", "vehicle")
+    assert Settings.from_env().measurement_source == "vehicle"
+
+
+def test_charge_location_flag_defaults_false_and_loads_explicit_true(monkeypatch):
+    monkeypatch.delenv("INCLUDE_CHARGE_LOCATION", raising=False)
+    assert Settings.from_env().include_charge_location is False
+    monkeypatch.setenv("INCLUDE_CHARGE_LOCATION", "true")
+    assert Settings.from_env().include_charge_location is True
+
+
+def test_charge_position_settings_default_off_and_load_local_exclusions(monkeypatch):
+    monkeypatch.delenv("INCLUDE_CHARGE_POSITION", raising=False)
+    monkeypatch.delenv("GPS_EXCLUDED_LOCATION_NAMES", raising=False)
+    cfg = Settings.from_env()
+    assert cfg.include_charge_position is False
+    assert cfg.gps_excluded_location_names == ""
+    monkeypatch.setenv("INCLUDE_CHARGE_POSITION", "true")
+    monkeypatch.setenv("GPS_EXCLUDED_LOCATION_NAMES", "Private Base,Family Place")
+    cfg = Settings.from_env()
+    assert cfg.include_charge_position is True
+    assert cfg.gps_excluded_location_names == "Private Base,Family Place"
+
+
+@pytest.mark.parametrize("value", ["yes", "1", "on", "sometimes"])
+def test_charge_location_flag_rejects_non_boolean_environment_values(monkeypatch, value):
+    monkeypatch.setenv("INCLUDE_CHARGE_LOCATION", value)
+    with pytest.raises(SyncError, match="INCLUDE_CHARGE_LOCATION"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize("value", ["yes", "1", "on", "sometimes"])
+def test_charge_position_flag_rejects_non_boolean_environment_values(monkeypatch, value):
+    monkeypatch.setenv("INCLUDE_CHARGE_POSITION", value)
+    with pytest.raises(SyncError, match="INCLUDE_CHARGE_POSITION"):
+        Settings.from_env()
+
+
+def test_gps_exclusion_configuration_rejects_empty_members_without_echoing_names(tmp_path):
+    cfg = replace(settings(tmp_path), gps_excluded_location_names="Private Base,,Other Place")
+    with pytest.raises(SyncError, match="empty geofence name") as error:
+        cfg.validate_read()
+    assert "Private Base" not in str(error.value)
+
+
+@pytest.mark.parametrize("measurement_source", ["wallbox", "source_vehicle", "vehicle,wallbox", "unknown"])
+def test_invalid_measurement_source_fails_closed(tmp_path, measurement_source):
+    cfg = replace(settings(tmp_path), measurement_source=measurement_source)
+    with pytest.raises(SyncError, match="MEASUREMENT_SOURCE"):
+        cfg.validate_read()
+
+
+@pytest.mark.parametrize(("charge_type", "measurement_source", "expected"), [
+    ("ac", "", "ac"), ("dc", "", "dc"), (None, "", None),
+    ("ac", "vehicle", "ac,source_vehicle"),
+    ("dc", "vehicle", "dc,source_vehicle"),
+    (None, "vehicle", "source_vehicle"),
+])
+def test_measurement_source_charge_info_combinations_are_deduplicated_and_not_attributes(
+        tmp_path, charge_type, measurement_source, expected):
+    cfg = replace(settings(tmp_path), measurement_source=measurement_source)
+    candidate = {
+        "date": "2026-05-01", "odometer_km": 50000, "trip_km": 100,
+        "attributes": ["wintertires", "trailer"], "quantity_kwh": 12.5, "price_exact": "4.25",
+        "end_percent": None, "charge_type": charge_type,
+        "measurement_source": measurement_source or None,
+    }
+
+    values = _write_values(candidate, cfg)
+
+    if expected is None:
+        assert "charge_info" not in values
+    else:
+        assert values["charge_info"] == expected
+    assert values["attributes"] == "wintertires,trailer"
+    assert "source_wallbox" not in values
+
+
+def test_measurement_source_preview_payload_warning_and_stale_configuration(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+    assert item["measurement_source"] is None
+    sync.settings = replace(cfg, measurement_source="vehicle")
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes == []
+
+    vehicle_sync = Synchronizer(replace(cfg, measurement_source="vehicle"), store, tm, sm)
+    preview = vehicle_sync.preview()
+    item = preview["items"][0]
+    assert item["measurement_source"] == "vehicle"
+    assert any("may include charging losses" in warning and "excluding losses" in warning
+               for warning in preview["warnings"])
+    vehicle_sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    sent = sm.writes[0]
+    assert sent["charge_info"] == "source_vehicle"
+    assert "source_vehicle" not in sent["attributes"]
+    assert "source_wallbox" not in sent
+
+
+def test_manual_vehicle_energy_never_claims_source_vehicle_but_normal_write_keeps_opt_in(tmp_path):
+    cfg = replace(settings(tmp_path), measurement_source="vehicle", include_charge_position=True,
+                  gps_excluded_location_names="Private Base")
+    normal_store = StateStore(str(tmp_path / "normal.sqlite3"))
+    normal_store.set_tire(date(2026, 1, 1), "wintertires")
+    normal_store.set_trailer_day(date(2026, 5, 1), False)
+    normal_tm = FakeTeslaMateWithDetails(
+        [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)],
+        {"1": charge_detail(1, samples=[(False, 11)])},
+    )
+    normal_tm.rows[0].update(address="Work Geofence", latitude=51.2, longitude=4.2)
+    normal_sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    normal_sync = Synchronizer(cfg, normal_store, normal_tm, normal_sm)
+    normal_item = normal_sync.preview()["items"][0]
+    normal_sync.write(normal_item["candidate_id"], normal_item["write_fingerprint"], True,
+                      include_position=True)
+    assert normal_sm.writes[0]["charge_info"] == "ac,source_vehicle"
+    assert normal_sm.writes[0]["position"] == "51.2,4.2"
+
+    manual_store = StateStore(str(tmp_path / "manual.sqlite3"))
+    manual_store.set_tire(date(2026, 1, 1), "wintertires")
+    manual_store.set_trailer_day(date(2026, 5, 1), False)
+    rows = [
+        charge(2, "2026-05-01T09:00:00+02:00", 50000, 10),
+        charge(3, "2026-05-01T12:00:00+02:00", 50000, 11),
+    ]
+    for row in rows:
+        row.update(address="Work Geofence", latitude=51.2, longitude=4.2)
+    manual_tm = FakeTeslaMateWithDetails(rows, {
+        "2": charge_detail(2, samples=[(False, 11)]),
+        "3": charge_detail(3, samples=[(False, 11)]),
+    })
+    manual_sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    manual_sync = Synchronizer(cfg, manual_store, manual_tm, manual_sm)
+    manual_item = manual_sync.preview()["items"][0]
+    assert manual_item["measurement_source"] == "vehicle"
+    assert manual_item["manual_measurement_source"] is None
+    assert manual_item["position"] == "51.2,4.2"
+    original_fingerprint = manual_item["write_fingerprint"]
+
+    manual_sync.settings = replace(cfg, measurement_source="")
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        manual_sync.write(manual_item["candidate_id"], original_fingerprint, True, {
+            "quantity_kwh": 20, "price": 5, "confirmed": True,
+        }, include_position=True)
+    assert manual_sm.writes == []
+
+    manual_sync.settings = cfg
+    manual_item = manual_sync.preview()["items"][0]
+    manual_sync.write(manual_item["candidate_id"], manual_item["write_fingerprint"], True, {
+        "quantity_kwh": 20, "price": 5, "confirmed": True,
+    }, include_position=True)
+    assert manual_sm.writes[0]["charge_info"] == "ac"
+    assert "source_vehicle" not in manual_sm.writes[0]["charge_info"]
+    assert manual_sm.writes[0]["position"] == "51.2,4.2"
+
+
+def test_charge_location_is_private_by_default_and_sent_only_when_opted_in(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row.update(address="Residence Geofence", latitude=51.0, longitude=4.0,
+               stationname="Private Charger", country="Private Country")
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    default_sync = Synchronizer(cfg, store, FakeTeslaMate([row]), sm)
+    default_preview = default_sync.preview()
+    default_item = default_preview["items"][0]
+    assert default_preview["include_charge_location"] is False
+    assert default_item["location"] is None
+    assert "false" in default_item["location_reason"]
+    default_sync.write(default_item["candidate_id"], default_item["write_fingerprint"], True)
+    assert "location" not in sm.writes[0]
+
+    opted_cfg = replace(cfg, include_charge_location=True)
+    opted_store = StateStore(str(tmp_path / "opted.sqlite3"))
+    opted_store.set_tire(date(2026, 1, 1), "wintertires")
+    opted_store.set_trailer_day(date(2026, 5, 1), False)
+    opted_sync = Synchronizer(opted_cfg, opted_store, FakeTeslaMate([row]), sm)
+    opted_preview = opted_sync.preview()
+    opted_item = opted_preview["items"][0]
+    assert opted_item["location"] == "Residence Geofence"
+    assert "unchanged first TeslaMateApi address" in opted_item["location_reason"]
+    assert any("addresses may identify private locations" in warning for warning in opted_preview["warnings"])
+    opted_sync.write(opted_item["candidate_id"], opted_item["write_fingerprint"], True)
+    sent = sm.writes[1]
+    assert sent["location"] == "Residence Geofence"
+    assert "position" not in sent and "stationname" not in sent and "country" not in sent
+    assert "Private Charger" not in sent["note"] and "Private Country" not in sent["note"]
+
+
+@pytest.mark.parametrize(("addresses", "expected_reason"), [
+    (["Residence Geofence", "Work Geofence"], "addresses differ"),
+    (["Residence Geofence", None], "every session"),
+    (["Residence Geofence", "  "], "every session"),
+])
+def test_charge_location_omitted_for_mixed_or_missing_group_addresses(tmp_path, addresses, expected_reason):
+    cfg = replace(settings(tmp_path), include_charge_location=True)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    rows = [
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+        charge(2, "2026-05-01T12:00:00+02:00", 50000, 11),
+    ]
+    rows[0]["address"], rows[1]["address"] = addresses
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMate(rows), sm).preview()["items"][0]
+
+    assert item["location"] is None
+    assert expected_reason in item["location_reason"]
+
+
+def test_charge_location_group_normalizes_for_comparison_preserves_original_and_works_for_manual_write(tmp_path):
+    cfg = replace(settings(tmp_path), include_charge_location=True)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    first = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    second = charge(2, "2026-05-01T12:00:00+02:00", 50000, 11)
+    first["address"], second["address"] = "Private Depot", " private   depot "
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([second, first]), sm)
+
+    item = sync.preview()["items"][0]
+    assert item["manual_review_eligible"] is True
+    assert item["location"] == "Private Depot"
+    sync.write(item["candidate_id"], item["write_fingerprint"], True, {
+        "quantity_kwh": 21, "price": 10, "confirmed": True,
+    })
+    sent = sm.writes[0]
+    assert sent["location"] == "Private Depot"
+    assert sent["note"] == item["manual_note"]
+    assert "Private Depot" not in sent["attributes"]
+
+
+def test_charge_location_source_and_opt_in_are_fingerprint_bound(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row["address"] = "Residence Geofence"
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([row]), sm)
+    item = sync.preview()["items"][0]
+
+    sync.settings = replace(cfg, include_charge_location=True)
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes == []
+
+
+def test_gps_position_reads_official_flat_charge_coordinates_and_is_independent_of_text_location(tmp_path):
+    cfg = replace(settings(tmp_path), include_charge_position=True,
+                  gps_excluded_location_names="Private Base", include_charge_location=False)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row.update(address="Work Geofence", latitude=51.234, longitude=4.567,
+               stationname="Sensitive Station", country="Sensitive Country", note="Sensitive Note")
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([row]), sm)
+
+    preview = sync.preview()
+    item = preview["items"][0]
+    assert item["position"] == "51.234,4.567"
+    assert item["position_context"] == "Work Geofence"
+    assert item["position_context"] == "Work Geofence"
+    assert item["location"] is None
+    assert preview["include_charge_position"] is True
+    assert any("not an absolute home-location guarantee" in warning for warning in preview["warnings"])
+    assert "position" not in item["sessions"][0]
+    assert "Sensitive Station" not in item["position_reason"]
+    assert "Sensitive Country" not in item["position_reason"]
+    assert "Sensitive Note" not in item["proposed_note"]
+    assert all("Sensitive" not in warning for warning in preview["warnings"])
+
+    with pytest.raises(UnsafeWrite, match="explicit boolean"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True, include_position=1)
+    default_write = sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert default_write["include_position"] is False
+    sent = sm.writes[0]
+    assert "position" not in sent
+    assert "position_context" not in sent
+    assert "location" not in sent
+    assert sent["note"] == item["proposed_note"]
+    assert "stationname" not in sent and "country" not in sent
+
+    explicit_store = StateStore(str(tmp_path / "explicit-position.sqlite3"))
+    explicit_store.set_tire(date(2026, 1, 1), "wintertires")
+    explicit_store.set_trailer_day(date(2026, 5, 1), False)
+    explicit_sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    explicit_sync = Synchronizer(cfg, explicit_store, FakeTeslaMate([row]), explicit_sm)
+    explicit_item = explicit_sync.preview()["items"][0]
+    explicit_result = explicit_sync.write(
+        explicit_item["candidate_id"], explicit_item["write_fingerprint"], True,
+        include_position=True,
+    )
+    assert explicit_result["include_position"] is True
+    assert explicit_sm.writes[0]["position"] == "51.234,4.567"
+    assert "position_context" not in explicit_sm.writes[0]
+    assert "Work Geofence" not in explicit_sm.writes[0]["note"]
+    assert "Work Geofence" not in explicit_sm.writes[0]["note"]
+
+    # Text-location sharing is a separate opt-in; it does not switch GPS on.
+    text_cfg = replace(settings(tmp_path), include_charge_location=True, include_charge_position=False)
+    text_store = StateStore(str(tmp_path / "text.sqlite3"))
+    text_store.set_tire(date(2026, 1, 1), "wintertires")
+    text_store.set_trailer_day(date(2026, 5, 1), False)
+    text_sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    text_sync = Synchronizer(text_cfg, text_store, FakeTeslaMate([row]), text_sm)
+    text_item = text_sync.preview()["items"][0]
+    assert text_item["location"] == "Work Geofence"
+    assert text_item["position"] is None
+    with pytest.raises(UnsafeWrite, match="disabled for this installation"):
+        text_sync.write(text_item["candidate_id"], text_item["write_fingerprint"], True,
+                        include_position=True)
+    assert text_sm.writes == []
+    text_sync.write(text_item["candidate_id"], text_item["write_fingerprint"], True)
+    assert text_sm.writes[0]["location"] == "Work Geofence"
+    assert "position" not in text_sm.writes[0]
+
+
+def test_gps_exclusion_is_normalized_privately_and_empty_list_fails_closed(tmp_path):
+    cfg = replace(settings(tmp_path), include_charge_position=True,
+                  gps_excluded_location_names="PRIVATE   BASE")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row.update(address=" private base ", latitude=51.2, longitude=4.2)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    item = Synchronizer(cfg, store, FakeTeslaMate([row]), sm).preview()["items"][0]
+    assert item["position"] is None
+    assert item["position_context"] is None
+    assert "locally excluded" in item["position_reason"]
+    assert "private base" not in item["position_reason"].casefold()
+    assert "51.2" not in item["position_reason"]
+    with pytest.raises(UnsafeWrite, match="no validated, privacy-checked GPS position"):
+        Synchronizer(cfg, store, FakeTeslaMate([row]), sm).write(
+            item["candidate_id"], item["write_fingerprint"], True, include_position=True,
+        )
+    assert sm.writes == []
+
+    empty_cfg = replace(cfg, gps_excluded_location_names="", include_charge_location=True)
+    empty_store = StateStore(str(tmp_path / "empty-exclusions.sqlite3"))
+    empty_store.set_tire(date(2026, 1, 1), "wintertires")
+    empty_store.set_trailer_day(date(2026, 5, 1), False)
+    empty_sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    empty_sync = Synchronizer(empty_cfg, empty_store, FakeTeslaMate([row]), empty_sm)
+    preview = empty_sync.preview()
+    candidate = preview["items"][0]
+    assert candidate["position"] is None
+    assert candidate["position_context"] is None
+    assert "GPS_EXCLUDED_LOCATION_NAMES" in candidate["position_reason"]
+    assert any("No coordinates are proposed" in warning for warning in preview["warnings"])
+    with pytest.raises(UnsafeWrite, match="requires GPS_EXCLUDED_LOCATION_NAMES"):
+        empty_sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True,
+                         include_position=True)
+    assert empty_sm.writes == []
+    empty_sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
+    assert "position" not in empty_sm.writes[0]
+    assert empty_sm.writes[0]["location"] == " private base "
+
+
+@pytest.mark.parametrize(("address", "coordinates", "reason"), [
+    (None, {"latitude": 51.2, "longitude": 4.2}, "known, non-empty"),
+    ("", {"latitude": 51.2, "longitude": 4.2}, "known, non-empty"),
+    ("Work Geofence", None, "complete valid coordinates are unavailable"),
+    ("Work Geofence", {"latitude": 91, "longitude": 4.2}, "complete valid coordinates are unavailable"),
+    ("Work Geofence", {"latitude": 51.2, "longitude": 181}, "complete valid coordinates are unavailable"),
+    ("Work Geofence", {"latitude": 0, "longitude": 4.2}, "complete valid coordinates are unavailable"),
+    ("Work Geofence", {"latitude": 51.2, "longitude": 0.0}, "complete valid coordinates are unavailable"),
+    ("Work Geofence", {"latitude": float("nan"), "longitude": 4.2}, "complete valid coordinates are unavailable"),
+    ("Work Geofence", {"latitude": float("inf"), "longitude": 4.2}, "complete valid coordinates are unavailable"),
+    ("Work Geofence", {"latitude": "51.2", "longitude": 4.2}, "complete valid coordinates are unavailable"),
+    ("Work Geofence", {"latitude": True, "longitude": 4.2}, "complete valid coordinates are unavailable"),
+])
+def test_gps_position_fails_closed_for_missing_or_invalid_name_and_coordinates(
+        tmp_path, address, coordinates, reason):
+    cfg = replace(settings(tmp_path), include_charge_position=True,
+                  gps_excluded_location_names="Private Base")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    coordinates = coordinates or {}
+    row.update(address=address, latitude=coordinates.get("latitude"), longitude=coordinates.get("longitude"))
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    item = Synchronizer(cfg, store, FakeTeslaMate([row]), sm).preview()["items"][0]
+
+    assert item["position"] is None
+    assert reason in item["position_reason"]
+
+
+@pytest.mark.parametrize(("addresses", "positions", "reason"), [
+    (["Work Geofence", "Elsewhere"],
+     [{"latitude": 51.2, "longitude": 4.2}, {"latitude": 51.2, "longitude": 4.2}],
+     "names differ"),
+    (["Work Geofence", "Work Geofence"],
+     [{"latitude": 51.2, "longitude": 4.2}, {"latitude": 51.21, "longitude": 4.2}],
+     "complete valid coordinates are unavailable"),
+    (["Work Geofence", "Work Geofence"],
+     [{"latitude": 51.2, "longitude": 4.2}, None],
+     "complete valid coordinates are unavailable"),
+])
+def test_gps_group_requires_same_geofence_and_exact_coordinates(tmp_path, addresses, positions, reason):
+    cfg = replace(settings(tmp_path), include_charge_position=True,
+                  gps_excluded_location_names="Private Base")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    rows = [
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+        charge(2, "2026-05-01T12:00:00+02:00", 50000, 10),
+    ]
+    for row, address, coordinates in zip(rows, addresses, positions):
+        coordinates = coordinates or {}
+        row.update(address=address, latitude=coordinates.get("latitude"), longitude=coordinates.get("longitude"))
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMate(rows), sm).preview()["items"][0]
+
+    assert item["position"] is None
+    assert reason in item["position_reason"]
+
+
+def test_gps_position_does_not_guess_unsupported_nested_coordinate_shape(tmp_path):
+    cfg = replace(settings(tmp_path), include_charge_position=True,
+                  gps_excluded_location_names="Private Base")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row.update(address="Work Geofence", position={"latitude": 51.2, "longitude": 4.2})
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMate([row]), sm).preview()["items"][0]
+
+    assert item["position"] is None
+    assert "complete valid coordinates are unavailable" in item["position_reason"]
+    assert "position" not in item["sessions"][0]
+    with pytest.raises(UnsafeWrite, match="no validated, privacy-checked GPS position"):
+        Synchronizer(cfg, store, FakeTeslaMate([row]), sm).write(
+            item["candidate_id"], item["write_fingerprint"], True, include_position=True,
+        )
+    assert sm.writes == []
+
+
+def test_gps_group_sends_one_identical_coordinate_pair_without_averaging_and_fingerprints_source(tmp_path):
+    cfg = replace(settings(tmp_path), include_charge_position=True,
+                  gps_excluded_location_names="Private Base")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    first = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    second = charge(2, "2026-05-01T12:00:00+02:00", 50000, 10)
+    first.update(address="Work Geofence", latitude=51.2, longitude=4.2)
+    second.update(address=" work   geofence ", latitude=51.20, longitude=4.200)
+    tm = FakeTeslaMate([second, first])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+
+    item = sync.preview()["items"][0]
+    assert item["position"] == "51.2,4.2"
+    confirmed_fingerprint = item["write_fingerprint"]
+    second["longitude"] = 4.21
+    changed = sync.preview()["items"][0]
+    assert changed["position"] is None
+    assert changed["write_fingerprint"] != confirmed_fingerprint
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(item["candidate_id"], confirmed_fingerprint, True, {
+            "quantity_kwh": 20, "price": 10, "confirmed": True,
+        }, include_position=True)
+    assert sm.writes == []
+
+
+def test_omitted_gps_coordinates_and_detail_envelope_locations_do_not_affect_public_preview_hashes(tmp_path):
+    for index, (enabled, excluded_names, address) in enumerate((
+        (False, "", "Work Geofence"),
+        (True, "Private Base", "Private Base"),
+    )):
+        cfg = replace(settings(tmp_path), include_charge_position=enabled,
+                      gps_excluded_location_names=excluded_names)
+        store = StateStore(str(tmp_path / f"privacy-{index}.sqlite3"))
+        store.set_tire(date(2026, 1, 1), "wintertires")
+        store.set_trailer_day(date(2026, 5, 1), False)
+        sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+        previews = []
+        for latitude, longitude, detail_address in [
+            (51.2, 4.2, "detail-only place alpha"),
+            (51.3, 4.3, "detail-only place beta"),
+        ]:
+            row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+            row.update(address=address, latitude=latitude, longitude=longitude)
+            detail = charge_detail(1, samples=[(False, 11, "2026-05-01T09:00:00+02:00")])
+            detail["data"]["charge"].update(
+                address=detail_address, latitude=latitude, longitude=longitude,
+                position={"latitude": latitude, "longitude": longitude},
+            )
+            detail["data"]["charge"]["charge_details"][0]["address"] = detail_address
+            tm = FakeTeslaMateWithDetails([row], {"1": detail})
+            previews.append(Synchronizer(cfg, store, tm, sm).preview()["items"][0])
+
+        assert previews[0]["position"] is None
+        assert previews[1]["position"] is None
+        assert previews[0]["position_context"] is None
+        assert previews[1]["position_context"] is None
+        assert previews[0]["write_fingerprint"] == previews[1]["write_fingerprint"]
+        assert previews[0]["charge_type_input_fingerprint"] == previews[1]["charge_type_input_fingerprint"]
+        public_json = json.dumps(previews[0])
+        for private_fragment in ("51.2,4.2", "51.3,4.3", "detail-only place alpha", "detail-only place beta"):
+            assert private_fragment not in public_json
+
+
+def test_position_context_change_stales_accepted_position_confirmation(tmp_path):
+    cfg = replace(settings(tmp_path), include_charge_position=True,
+                  gps_excluded_location_names="Private Base")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row.update(address="Work Geofence", latitude=51.2, longitude=4.2)
+    tm = FakeTeslaMate([row])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    confirmed = sync.preview()["items"][0]
+    assert confirmed["position"] == "51.2,4.2"
+    assert confirmed["position_context"] == "Work Geofence"
+
+    row["address"] = "Garage Geofence"
+    changed = sync.preview()["items"][0]
+    assert changed["position"] == confirmed["position"]
+    assert changed["position_context"] == "Garage Geofence"
+    assert changed["write_fingerprint"] != confirmed["write_fingerprint"]
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(confirmed["candidate_id"], confirmed["write_fingerprint"], True,
+                   include_position=True)
+    assert sm.writes == []
+
+
+def test_gps_position_setting_and_exclusion_config_are_fingerprint_bound(tmp_path):
+    cfg = replace(settings(tmp_path), include_charge_position=True,
+                  gps_excluded_location_names="Private Base")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row.update(address="Work Geofence", latitude=51.2, longitude=4.2)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([row]), sm)
+    candidate = sync.preview()["items"][0]
+
+    sync.settings = replace(cfg, gps_excluded_location_names="Another Private Place")
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
+    assert sm.writes == []
+
+    current = sync.preview()["items"][0]
+    sync.settings = replace(sync.settings, include_charge_position=False)
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(current["candidate_id"], current["write_fingerprint"], True)
+    assert sm.writes == []
+
+    sync.settings = replace(cfg, include_charge_location=True)
+    current = sync.preview()["items"][0]
+    row["address"] = "Work"
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(current["candidate_id"], current["write_fingerprint"], True)
+    assert sm.writes == []
 
 
 @pytest.mark.parametrize(("driving_style", "streets"), [
@@ -1248,7 +2192,11 @@ def test_spritmonitor_documented_response_paging_and_write_contract():
     assert kwargs["params"]["price"] == "0.00"
     assert kwargs["params"]["pricetype"] == 0
     assert kwargs["params"]["currencyid"] == 0
-    assert result["errors"] == 0
+    assert result.diagnostic == {
+        "code": "confirmed_success", "http_status": 200,
+        "response_type": "object", "response_keys": ["errors", "id"],
+        "response_value_types": {"errors": "integer", "id": "integer"},
+    }
 
     rejected = SpritmonitorApi(
         "https://api.spritmonitor.de/v1", 7, "not-a-real-token", "not-a-real-app-id",
@@ -1278,7 +2226,7 @@ def test_upstream_clients_disable_redirects_and_reject_all_3xx():
 
     sm_write_redirect = RecordingSession(lambda _url, _kwargs: {"errors": 0}, status_code=308)
     client = SpritmonitorApi("https://spritmonitor", 7, "secret", "app", sm_write_redirect)
-    with pytest.raises(SyncError, match="HTTP 308 redirect"):
+    with pytest.raises(SyncError, match="outcome is uncertain"):
         client.add_fueling({"tank_id": 2, "quantity": 10, "price": 0, "pricetype": 0, "currencyid": 0})
     assert sm_write_redirect.calls[0][1]["allow_redirects"] is False
 
@@ -1593,6 +2541,285 @@ def test_charge_type_requires_strict_boolean_and_positive_power(tmp_path, fast, 
     assert item["charge_type_source"] == "teslamate_api_charge_details"
     assert bool(item["charge_type_reason"])
     assert tm.detail_calls == ["1"]
+
+
+def test_charging_power_is_time_weighted_previewed_fingerprinted_and_written_once(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    start = "2026-05-01T09:00:00+02:00"
+    row = charge(1, start, 50000, 10, end="2026-05-01T09:10:00+02:00")
+    row["battery_details"] = {"start_battery_level": 31, "end_battery_level": 57}
+    tm = FakeTeslaMateWithDetails([row], {
+        "1": power_detail_from_offsets(1, start, [(0, 10), (300, 20), (600, 30)]),
+    })
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+
+    preview = sync.preview()
+    item = preview["items"][0]
+    assert item["charging_power_kw"] == 25.0
+    assert "time-weighted right-sample mean" in item["charging_power_reason"]
+    assert preview["charging_power_contract"]["quality_policy"].find("90%") >= 0
+    assert item["proposed_note"] == (
+        "Added by TeslaMate-Spritmonitor Sync | battery 31% → 57% | estimated used energy"
+    )
+    assert item["manual_note"] == (
+        "Added by TeslaMate-Spritmonitor Sync | battery 31% → 57% | energy and price totals confirmed manually"
+    )
+    assert tm.detail_calls == ["1"]
+
+    sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    sent = sm.writes[0]
+    assert sent["charging_power"] == 25.0
+    assert sent["note"] == item["proposed_note"]
+    assert sent["type"] == item["fueling_type"] == "notfull"
+    assert "source_wallbox" not in sent and "source_vehicle" not in sent
+    assert tm.detail_calls == ["1", "1"]
+
+
+def test_charging_power_fingerprint_binds_raw_timing_even_if_rounded_payload_is_unchanged(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    start = "2026-05-01T09:00:00+02:00"
+    row = charge(1, start, 50000, 10, end="2026-05-01T09:10:00+02:00")
+    detail = power_detail_from_offsets(1, start, [(0, 11), (300, 11), (600, 11)])
+    tm = FakeTeslaMateWithDetails([row], {"1": detail})
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    confirmed = sync.preview()["items"][0]
+    detail["data"]["charge"]["charge_details"][1]["date"] = "2026-05-01T09:04:59+02:00"
+    detail["data"]["charge"]["charge_details"][2]["date"] = "2026-05-01T09:09:59+02:00"
+    changed = sync.preview()["items"][0]
+
+    assert changed["charging_power_kw"] == confirmed["charging_power_kw"] == 11.0
+    assert changed["write_fingerprint"] != confirmed["write_fingerprint"]
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(confirmed["candidate_id"], confirmed["write_fingerprint"], True)
+    assert tm.detail_calls == ["1", "1", "1"]
+    assert sm.writes == []
+
+
+@pytest.mark.parametrize(("points", "end", "expected_reason"), [
+    ([(0, 10), (300, 0), (600, 20)], 600, "contiguous unavailable-power outage above 300 seconds"),
+    ([(0, 10), (300, None), (600, 20)], 600, "contiguous unavailable-power outage above 300 seconds"),
+    ([(0, 10), (300, 20), (300, 30)], 600, "different timestamps"),
+    ([(0, 10), (301, 20), (600, 30)], 600, "above 300 seconds"),
+    ([(0, 10), (300, 20), (600, 30)], 700, "below 90%"),
+    ([(0, 10), (300, 20), (601, 30)], 600, "outside its session"),
+    ([(301, 10), (450, 20), (600, 30)], 600, "session edge above 300 seconds"),
+    ([(0, 10), (300, 20)], 600, "at least 3 power samples"),
+])
+def test_charging_power_quality_bounds_fail_closed(tmp_path, points, end, expected_reason):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    start = "2026-05-01T09:00:00+02:00"
+    row = charge(1, start, 50000, 10,
+                 end=(datetime.fromisoformat(start) + timedelta(seconds=end)).isoformat())
+    tm = FakeTeslaMateWithDetails([row], {
+        "1": power_detail_from_offsets(1, start, points),
+    })
+    item = Synchronizer(cfg, store, tm, FakeSpritmonitor([
+        {"id": 8, "date": "30.04.2026", "odometer": 49900},
+    ])).preview()["items"][0]
+
+    assert item["charging_power_kw"] is None
+    assert expected_reason in item["charging_power_reason"]
+
+
+def test_power_estimate_accepts_one_coalesced_non_positive_sample_at_99_1_percent_coverage(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    start = "2026-05-01T09:00:00+02:00"
+    row = charge(987, start, 50000, 10, end="2026-05-01T09:05:33+02:00")
+    points = [(offset, 0 if index == 0 else 119.6)
+              for index, offset in enumerate(range(0, 334, 3))]
+    detail = power_detail_from_offsets(987, start, points)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMateWithDetails([row], {"987": detail}), sm).preview()["items"][0]
+
+    assert len(points) == 112
+    assert item["charging_power_kw"] == 119.6
+    assert "time-weighted right-sample mean" in item["charging_power_reason"]
+    assert "estimate" in item["charging_power_reason"]
+
+
+def test_charging_power_ignores_one_interior_zero_without_bridging_and_uses_full_session_coverage(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    start = "2026-05-01T09:00:00+02:00"
+    row = charge(799, start, 50000, 10, end="2026-05-01T09:05:00+02:00")
+    points = [(index, 0 if index == 150 else 119.6) for index in range(301)]
+    detail = power_detail_from_offsets(799, start, points)
+    # API order may not be chronological; sorting uses original timestamps without filtering rows.
+    detail["data"]["charge"]["charge_details"].reverse()
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMateWithDetails([row], {"799": detail}), sm).preview()["items"][0]
+
+    assert item["charging_power_kw"] == 119.6
+    assert "estimate" in item["charging_power_reason"]
+
+
+@pytest.mark.parametrize("missing_side", ["early", "late"])
+def test_charging_power_coverage_includes_missing_early_and_late_session_intervals(tmp_path, missing_side):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    start = "2026-05-01T09:00:00+02:00"
+    row = charge(800, start, 50000, 10, end="2026-05-01T09:05:00+02:00")
+    powers = [None, 10, 10, 10] if missing_side == "early" else [10, 10, 10, None]
+    points = [(index * 100, power) for index, power in enumerate(powers)]
+    detail = power_detail_from_offsets(800, start, points)
+    # Put the last sample at the actual session end; each missing edge interval is 100s.
+    if missing_side == "late":
+        detail["data"]["charge"]["charge_details"][-1]["date"] = "2026-05-01T09:05:00+02:00"
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMateWithDetails([row], {"800": detail}), sm).preview()["items"][0]
+
+    assert item["charging_power_kw"] is None
+    assert "cover below 90% of the full session" in item["charging_power_reason"]
+
+
+def test_charging_power_does_not_bridge_holes_and_rejects_long_contiguous_missing_outage(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    start = "2026-05-01T09:00:00+02:00"
+    row = charge(801, start, 50000, 10, end="2026-05-01T09:05:00+02:00")
+    points = [(0, 10), (100, None), (200, 10), (300, 10)]
+    details = power_detail_from_offsets(801, start, points)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    hole_item = Synchronizer(cfg, store, FakeTeslaMateWithDetails([row], {"801": details}), sm).preview()["items"][0]
+    assert hole_item["charging_power_kw"] is None
+    assert "at least 3 positive samples used in 2 valid intervals" in hole_item["charging_power_reason"]
+
+    row_long = charge(802, start, 50000, 10, end="2026-05-01T09:16:40+02:00")
+    long_points = [(index * 10, 0 if 20 <= index <= 60 else 10) for index in range(101)]
+    long_detail = power_detail_from_offsets(802, start, long_points)
+    long_item = Synchronizer(
+        cfg, store, FakeTeslaMateWithDetails([row_long], {"802": long_detail}), sm,
+    ).preview()["items"][0]
+    assert long_item["charging_power_kw"] is None
+    assert "contiguous unavailable-power outage above 300 seconds" in long_item["charging_power_reason"]
+
+
+def test_charging_power_rejects_naive_sample_timestamp_and_rounds_half_up(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    start = "2026-05-01T09:00:00+02:00"
+    row = charge(1, start, 50000, 10, end="2026-05-01T09:10:00+02:00")
+    naive = dated_charge_detail(1, [
+        ("2026-05-01T09:00:00", 10),
+        ("2026-05-01T09:05:00+02:00", 10),
+        ("2026-05-01T09:10:00+02:00", 10),
+    ])
+    tm = FakeTeslaMateWithDetails([row], {"1": naive})
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    item = Synchronizer(cfg, store, tm, sm).preview()["items"][0]
+    assert item["charging_power_kw"] is None
+    assert "timezone-naive" in item["charging_power_reason"]
+
+    tm.details["1"] = power_detail_from_offsets(
+        1, start, [(0, 10.05), (300, 10.05), (600, 10.05)],
+    )
+    rounded = Synchronizer(cfg, store, tm, sm).preview()["items"][0]
+    assert rounded["charging_power_kw"] == 10.1
+
+
+def test_charging_power_uses_actual_elapsed_time_across_dst_transition(tmp_path):
+    cfg = replace(settings(tmp_path), timezone="America/New_York")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 3, 8), False)
+    start = "2026-03-08T01:55:00-05:00"
+    row = charge(1, start, 50000, 10, end="2026-03-08T03:05:00-04:00")
+    detail = dated_charge_detail(1, [
+        ("2026-03-08T01:55:00-05:00", 10),
+        ("2026-03-08T03:00:00-04:00", 20),
+        ("2026-03-08T03:05:00-04:00", 30),
+    ])
+    sm = FakeSpritmonitor([{"id": 8, "date": "07.03.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMateWithDetails([row], {"1": detail}), sm).preview()["items"][0]
+
+    assert item["charging_power_kw"] == 25.0
+
+
+def test_charging_power_combines_session_means_without_inter_session_pause(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    first_start, second_start = "2026-05-01T09:00:00+02:00", "2026-05-01T12:00:00+02:00"
+    rows = [
+        charge(1, first_start, 50000, 10, end="2026-05-01T09:10:00+02:00"),
+        charge(2, second_start, 50000, 10, end="2026-05-01T12:05:00+02:00"),
+    ]
+    details = {
+        "1": power_detail_from_offsets(1, first_start, [(0, 10), (300, 20), (600, 30)]),
+        "2": power_detail_from_offsets(2, second_start, [(0, 30), (150, 30), (300, 30)]),
+    }
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMateWithDetails(rows, details), sm).preview()["items"][0]
+
+    assert item["charging_power_kw"] == 26.7
+
+
+def test_charging_power_requires_every_session_to_be_valid_and_rejects_overlap_or_duplicate_ids(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    first_start, second_start = "2026-05-01T09:00:00+02:00", "2026-05-01T12:00:00+02:00"
+    good = charge(1, first_start, 50000, 10, end="2026-05-01T09:10:00+02:00")
+    second = charge(2, second_start, 50000, 10, end="2026-05-01T12:10:00+02:00")
+    details = {
+        "1": power_detail_from_offsets(1, first_start, [(0, 10), (300, 20), (600, 30)]),
+        "2": dated_charge_detail(2, [(second_start, 10), ("2026-05-01T12:05:00+02:00", None),
+                                     ("2026-05-01T12:10:00+02:00", 30)]),
+    }
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    multi = Synchronizer(cfg, store, FakeTeslaMateWithDetails([good, second], details), sm).preview()["items"][0]
+    assert multi["charging_power_kw"] is None
+    assert "charge 2" in multi["charging_power_reason"]
+
+    overlap = charge(2, "2026-05-01T09:05:00+02:00", 50000, 10,
+                     end="2026-05-01T09:15:00+02:00")
+    overlap_details = {
+        "1": power_detail_from_offsets(1, first_start, [(0, 10), (300, 20), (600, 30)]),
+        "2": power_detail_from_offsets(2, "2026-05-01T09:05:00+02:00", [(0, 10), (300, 20), (600, 30)]),
+    }
+    overlap_item = Synchronizer(
+        cfg, store, FakeTeslaMateWithDetails([good, overlap], overlap_details), sm,
+    ).preview()["items"][0]
+    assert overlap_item["charging_power_kw"] is None
+    assert "overlapping sessions" in overlap_item["charging_power_reason"]
+
+    duplicate = charge(1, "2026-05-01T12:00:00+02:00", 50000, 10,
+                       end="2026-05-01T12:10:00+02:00")
+    duplicate_item = Synchronizer(
+        cfg, store, FakeTeslaMateWithDetails([good, duplicate], details), sm,
+    ).preview()["items"][0]
+    assert duplicate_item["charging_power_kw"] is None
+    assert "charge IDs are duplicated" in duplicate_item["charging_power_reason"]
 
 
 def test_mixed_session_proposals_and_invalid_details_are_unknown(tmp_path):
