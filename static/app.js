@@ -19,7 +19,7 @@
     manualReviewMode: false,
     manualValues: null,
     positionConsentInput: null,
-    savedUnverifiedCandidateKeys: new Set(),
+    localWriteOutcomes: new Map(),
     writing: false,
   };
   const PAGE_SIZE = 25;
@@ -150,6 +150,67 @@
 
   function candidateWriteKey(candidate) {
     return candidate?.candidate_id || "";
+  }
+
+  function isKnownWriteOutcome(status) {
+    return ["succeeded", "saved_unverified_details", "saved_with_mismatched_details", "unknown", "rejected", "pending"]
+      .includes(status);
+  }
+
+  function writeOutcomeMessage(status) {
+    if (status === "succeeded") return "Earlier attempt reported success; check current state in Spritmonitor. The preview is being refreshed.";
+    if (status === "saved_with_mismatched_details") {
+      return "Entry found in Spritmonitor; some details differ or could not be verified. Check them before continuing. Do not submit again.";
+    }
+    if (status === "saved_unverified_details") {
+      return "Entry found in Spritmonitor; some additional fields could not be verified. Check them before continuing. Do not submit again.";
+    }
+    if (status === "unknown") return "Write status is unknown. Check Spritmonitor's current state before trying again. Do not resubmit.";
+    if (status === "rejected") return "The write was rejected. Check Spritmonitor's current state before trying again. Do not resubmit.";
+    if (status === "pending") return "The write is pending. Check Spritmonitor's current state before trying again. Do not resubmit.";
+    return "";
+  }
+
+  function writeOutcomeBadge(status) {
+    if (status === "succeeded") return "Earlier attempt · success";
+    if (status === "saved_unverified_details") return "Found earlier · unverified";
+    if (status === "saved_with_mismatched_details") return "Found earlier · differs or unverified";
+    if (status === "unknown") return "Write status unknown";
+    if (status === "rejected") return "Write rejected";
+    if (status === "pending") return "Write pending";
+    return "";
+  }
+
+  function writeOutcomeCardNote(status) {
+    if (status === "succeeded") return "Earlier attempt reported success. Check its current state in Spritmonitor. Do not resubmit.";
+    if (status === "saved_unverified_details") return "Entry was found during the earlier attempt; some additional fields could not be verified. Check its current state in Spritmonitor. Do not resubmit.";
+    if (status === "saved_with_mismatched_details") return "Entry was found during the earlier attempt; some details differed or could not be verified. Check its current state in Spritmonitor. Do not resubmit.";
+    if (status === "unknown") return "Write status remains unknown. Check Spritmonitor's current state before trying again. Do not resubmit.";
+    if (status === "rejected") return "The earlier write was rejected. Check Spritmonitor's current state before trying again. Do not resubmit.";
+    if (status === "pending") return "The earlier write is pending. Check Spritmonitor's current state before trying again. Do not resubmit.";
+    return "";
+  }
+
+  function writeOutcomeStatus(candidate) {
+    const durableStatus = candidate?.write_status?.status;
+    return isKnownWriteOutcome(durableStatus)
+      ? durableStatus
+      : state.localWriteOutcomes.get(candidateWriteKey(candidate)) || "";
+  }
+
+  function proposedNoteLabel(candidate) {
+    return writeOutcomeStatus(candidate) ? "Current proposal, not stored entry" : "Note to Spritmonitor";
+  }
+
+  function proposedNoteCopy(candidate) {
+    const status = writeOutcomeStatus(candidate);
+    if (isSavedReadbackStatus(status)) return "Current proposal only. Check the current note in Spritmonitor.";
+    if (status) return "This is preview text only. Check Spritmonitor before trying again.";
+    return "The server adds this exact text to the entry.";
+  }
+
+  function isSavedReadbackStatus(status) {
+    return ["saved_unverified_details", "saved_with_mismatched_details"].includes(status);
   }
 
   function showError(container, message) {
@@ -653,9 +714,9 @@
     const panel = element("section", "proposed-note");
     panel.setAttribute("aria-label", "Proposed Spritmonitor note");
     panel.append(
-      element("span", "proposed-note__label", "Note to Spritmonitor"),
+      element("span", "proposed-note__label", proposedNoteLabel(candidate)),
       element("p", "proposed-note__text", proposedNoteValue(candidate, manualReview)),
-      element("p", "proposed-note__copy", "The server adds this exact text to the entry."),
+      element("p", "proposed-note__copy", proposedNoteCopy(candidate)),
     );
     return panel;
   }
@@ -720,7 +781,7 @@
       ["End charge", sessionSignalValue(candidate?.end_percent, "%")],
       ["Session duration", sessionSignalValue(candidate?.charging_duration_min, "min")],
       ["Peak power (observed)", chargingPowerValue(candidate)],
-      ["Note to Spritmonitor", proposedNoteValue(candidate, manualReview)],
+      [proposedNoteLabel(candidate), proposedNoteValue(candidate, manualReview)],
       ["Charge location (if enabled)", locationValue(candidate)],
       ["Location context · review only", locationReason(candidate) || "Not provided"],
     ].forEach(([label, value]) => appendSummaryValue(
@@ -1049,8 +1110,8 @@
   function renderCandidate(candidate) {
     const manualCandidate = candidate.manual_review_eligible === true;
     const manualReady = manualReviewAvailable(candidate);
-    const alreadySavedUnverified = candidate.write_status?.status === "saved_unverified_details"
-      || state.savedUnverifiedCandidateKeys.has(candidateWriteKey(candidate));
+    const outcomeStatus = writeOutcomeStatus(candidate);
+    const writeOutcomeLocked = Boolean(outcomeStatus);
     const statusEligible = candidate.status === "eligible_for_explicit_write";
     const costReady = hasCompleteCost(candidate);
     const ambiguousZero = candidate.cost_status === "ambiguous_zero";
@@ -1059,7 +1120,7 @@
     const costBlocked = statusEligible && !costReady;
     const energyBlocked = statusEligible && costReady && !energyReady;
     const blocked = !manualCandidate && (candidate.status === "blocked" || costBlocked || energyBlocked);
-    const kind = eligible ? "eligible" : blocked ? "blocked" : "review";
+    const kind = writeOutcomeLocked ? "review" : eligible ? "eligible" : blocked ? "blocked" : "review";
     const card = element("article", `candidate-card candidate-card--${kind}`);
     const body = element("div", "candidate-card__body");
     const head = element("div", "candidate-head");
@@ -1071,8 +1132,8 @@
       const suffix = ids.length > 3 ? ` + ${ids.length - 3}` : "";
       heading.append(element("p", "candidate-session", `${numberLabel(ids.length)} ${ids.length === 1 ? "session" : "sessions"} · ID ${shownIds}${suffix}`));
     }
-    const badgeLabel = alreadySavedUnverified ? "Saved · check details" : manualCandidate ? "Manual review" : ambiguousZero ? "Zero or unknown" : costBlocked ? "Costs unclear" : energyBlocked ? "Energy unavailable" : eligible ? "Ready to confirm" : blocked ? "Cannot be processed" : "Needs review";
-    const badge = element("span", `candidate-badge candidate-badge--${alreadySavedUnverified ? "review" : kind}`, badgeLabel);
+    const badgeLabel = writeOutcomeLocked ? writeOutcomeBadge(outcomeStatus) : manualCandidate ? "Manual review" : ambiguousZero ? "Zero or unknown" : costBlocked ? "Costs unclear" : energyBlocked ? "Energy unavailable" : eligible ? "Ready to confirm" : blocked ? "Cannot be processed" : "Needs review";
+    const badge = element("span", `candidate-badge candidate-badge--${kind}`, badgeLabel);
     head.append(heading, badge);
     body.append(head);
 
@@ -1136,8 +1197,8 @@
     }
     body.append(extraDetails.details);
 
-    if (alreadySavedUnverified) {
-      body.append(element("p", "candidate-saved-note", "Entry already found. Do not submit again."));
+    if (writeOutcomeLocked) {
+      body.append(element("p", "candidate-saved-note", writeOutcomeCardNote(outcomeStatus)));
     } else if (manualReady || (eligible && candidate.candidate_id)) {
       const actions = element("div", "candidate-actions");
       const label = element("label", "candidate-confirm");
@@ -1743,6 +1804,11 @@
   }
 
   function openManualReview(candidate) {
+    const outcomeStatus = writeOutcomeStatus(candidate);
+    if (outcomeStatus) {
+      setAppMessage(writeOutcomeCardNote(outcomeStatus), "info");
+      return;
+    }
     if (!state.uiConfigResolved) {
       setAppMessage("Access settings are still being checked. Try again in a moment.", "info");
       return;
@@ -1767,6 +1833,11 @@
   }
 
   function openConfirmation(candidate) {
+    const outcomeStatus = writeOutcomeStatus(candidate);
+    if (outcomeStatus) {
+      setAppMessage(writeOutcomeCardNote(outcomeStatus), "info");
+      return;
+    }
     if (!state.uiConfigResolved) {
       setAppMessage("Access settings are still being checked. Try again in a moment.", "info");
       return;
@@ -1818,7 +1889,7 @@
   async function writeCandidate(event) {
     event.preventDefault();
     const candidate = state.selectedCandidate;
-    if (!candidate || !canWrite() || state.writing) return;
+    if (!candidate || writeOutcomeStatus(candidate) || !canWrite() || state.writing) return;
 
     if (state.manualReviewMode && state.manualValues === null) {
       if (!manualReviewAvailable(candidate)) {
@@ -1870,15 +1941,13 @@
       });
       confirmDialog.close();
       const succeeded = result?.status === "succeeded";
-      const savedUnverified = result?.status === "saved_unverified_details";
-      if (savedUnverified) state.savedUnverifiedCandidateKeys.add(candidateWriteKey(candidate));
+      const writeOutcome = isKnownWriteOutcome(result?.status) ? result.status : "";
+      if (writeOutcome) state.localWriteOutcomes.set(candidateWriteKey(candidate), writeOutcome);
       setAppMessage(
-        succeeded
-          ? "The session was added to Spritmonitor. The preview is being refreshed."
-          : savedUnverified
-            ? "Entry found in Spritmonitor; some additional fields could not be verified. Check them before continuing. Do not submit again."
-            : "The write request was sent. Check its status before making further changes.",
-        succeeded ? "success" : "info",
+        writeOutcome
+          ? writeOutcomeMessage(writeOutcome)
+          : "The write request was sent. Check its status before making further changes.",
+        succeeded ? "success" : writeOutcome === "rejected" ? "error" : "info",
       );
       await loadPreview();
     } catch (error) {

@@ -215,6 +215,8 @@ function loadMockedApp(items, {
   proxyManagedAuth = true,
   sensitiveGetsRequireToken = false,
   writeStatus = "succeeded",
+  writeDiagnostic,
+  writeErrors,
   previewWarnings = [],
   previewBoundary = null,
   reconciliationItems = [],
@@ -228,13 +230,16 @@ function loadMockedApp(items, {
   ])];
   const document = new FakeDocument(ids);
   const requests = [];
+  const writeResult = { status: writeStatus };
+  if (writeDiagnostic !== undefined) writeResult.diagnostic = writeDiagnostic;
+  if (writeErrors !== undefined) writeResult.errors = writeErrors;
   const responses = {
     "/api/v1/ui-config": { proxy_managed_auth: proxyManagedAuth },
     "/api/v1/preview": { items, warnings: previewWarnings, boundary: previewBoundary },
     "/api/v1/reconciliation": { items: reconciliationItems, warnings: reconciliationWarnings },
     "/api/v1/tyres": { items: [] },
     "/api/v1/trailer-days": { items: [] },
-    "/api/v1/write": { status: writeStatus },
+    "/api/v1/write": writeResult,
   };
   const context = {
     document,
@@ -297,7 +302,7 @@ test("candidate and both confirmation flows show null as unknown and preserve nu
     position_context: "Vehicle east lot, TeslaMate address fallback",
     position_reason: "Explicit GPS configuration is active.",
   }, true);
-  const { document, requests } = loadMockedApp([regular, manual]);
+  const { document, requests } = loadMockedApp([regular, manual], { writeStatus: "succeeded", writeErrors: 0 });
   await tick();
   await tick();
 
@@ -359,7 +364,12 @@ test("candidate and both confirmation flows show null as unknown and preserve nu
   finalCheck.dispatchEvent({ type: "change" });
   document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
   await tick();
-  assert.equal(document.getElementById("app-message").textContent, "The session was added to Spritmonitor. The preview is being refreshed.");
+  assert.equal(document.getElementById("app-message").textContent, "Earlier attempt reported success; check current state in Spritmonitor. The preview is being refreshed.");
+  const justWrittenCard = document.querySelectorAll(".candidate-card")
+    .find((card) => card.querySelector(".candidate-saved-note")?.textContent.includes("Earlier attempt reported success"));
+  assert.equal(justWrittenCard.querySelector(".candidate-badge")?.textContent, "Earlier attempt · success");
+  assert.equal(justWrittenCard.querySelector(".candidate-saved-note")?.textContent, "Earlier attempt reported success. Check its current state in Spritmonitor. Do not resubmit.");
+  assert.equal(justWrittenCard.querySelector(".proposed-note__label")?.textContent, "Current proposal, not stored entry");
   const write = requests.find((request) => request.method === "POST");
   assert.ok(write, "the mocked confirmation should reach the mocked write endpoint");
   const writeBody = JSON.parse(write.body);
@@ -416,7 +426,62 @@ test("saved_unverified_details reports an existing entry, refreshes, and suppres
   assert.ok(mock.requests.every(({ url }) => url.startsWith("/api/v1/")), "all calls remain inside the API mock");
 });
 
-test("a fresh preview with durable saved_unverified_details is labelled and write-locked", async () => {
+test("saved_with_mismatched_details uses the manual flow, ignores diagnostics, and never resends", async () => {
+  const diagnostic = {
+    mismatched_fields: ["note", "position", "<img src=x onerror=alert(1)>"],
+    unverified_fields: ["charging_power"],
+  };
+  const mock = loadMockedApp(
+    [candidate("mismatch-manual", {
+      manual_note: "The manually reviewed note differs from the automatic proposal.",
+      proposed_note: "Automatic proposal; not the manual note.",
+    }, true)],
+    { writeStatus: "saved_with_mismatched_details", writeDiagnostic: diagnostic },
+  );
+  await tick();
+  await tick();
+
+  const document = mock.document;
+  const button = document.querySelector(".candidate-write");
+  const reviewCheck = button.closest(".candidate-actions").querySelector(".candidate-confirm input");
+  reviewCheck.checked = true;
+  reviewCheck.dispatchEvent({ type: "change" });
+  button.click();
+  document.getElementById("manual-quantity").value = "9.25";
+  document.getElementById("manual-price").value = "4.5";
+  document.getElementById("manual-quantity").dispatchEvent({ type: "input" });
+  document.getElementById("manual-price").dispatchEvent({ type: "input" });
+  document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  assert.equal(dialogField(document, "Note to Spritmonitor")?.querySelector("strong")?.textContent, "The manually reviewed note differs from the automatic proposal.");
+  const confirmCheck = document.getElementById("dialog-confirm-check");
+  confirmCheck.checked = true;
+  confirmCheck.dispatchEvent({ type: "change" });
+  document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await tick();
+  await tick();
+
+  const message = document.getElementById("app-message");
+  assert.equal(message.textContent, "Entry found in Spritmonitor; some details differ or could not be verified. Check them before continuing. Do not submit again.");
+  assert.equal(message.dataset.kind, "info", "a verified existing entry is not shown as a failure");
+  assert.equal(message.querySelector("img"), null, "diagnostic content is not rendered as markup");
+  assert.doesNotMatch(message.textContent, /note|position|mismatched_fields/i, "diagnostic field names are not exposed");
+  assert.equal(mock.requests.filter(({ url, method }) => url === "/api/v1/write" && method === "POST").length, 1);
+  assert.equal(mock.requests.filter(({ url, method }) => url === "/api/v1/preview" && method === "GET").length, 2, "the preview refreshes after the result");
+  const savedCard = document.querySelector(".candidate-card");
+  assert.equal(savedCard.querySelector(".candidate-write"), null);
+  assert.match(savedCard.querySelector(".candidate-badge")?.textContent || "", /Found earlier · differs or unverified/);
+  assert.equal(savedCard.querySelector(".candidate-saved-note")?.textContent, "Entry was found during the earlier attempt; some details differed or could not be verified. Check its current state in Spritmonitor. Do not resubmit.");
+  assert.equal(savedCard.querySelector(".proposed-note__label")?.textContent, "Current proposal, not stored entry");
+  assert.match(savedCard.querySelector(".proposed-note__copy")?.textContent || "", /Check the current note in Spritmonitor/);
+  assert.equal(savedCard.querySelector(".proposed-note__text")?.textContent, "The manually reviewed note differs from the automatic proposal.");
+
+  document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await tick();
+  assert.equal(mock.requests.filter(({ url, method }) => url === "/api/v1/write" && method === "POST").length, 1, "no retry or second manual write is sent");
+  assert.ok(mock.requests.every(({ url }) => url.startsWith("/api/v1/")), "all calls remain mocked API calls");
+});
+
+test("a fresh preview with durable saved_unverified_details stays historical and write-locked", async () => {
   const saved = candidate("durable-saved-unverified", {
     proposed_note: "Sensitive note stays out of the status message.",
     write_status: { status: "saved_unverified_details" },
@@ -424,13 +489,99 @@ test("a fresh preview with durable saved_unverified_details is labelled and writ
   const mock = loadMockedApp([saved]);
   await tick();
   await tick();
+  mock.document.getElementById("refresh-reconciliation").click();
+  await tick();
+  await tick();
 
   const card = mock.document.querySelector(".candidate-card");
-  assert.match(card.querySelector(".candidate-badge")?.textContent || "", /Saved · check details/);
+  assert.match(card.querySelector(".candidate-badge")?.textContent || "", /Found earlier · unverified/);
   assert.equal(card.querySelector(".candidate-write"), null, "durable status disables the write action after reload");
-  assert.equal(card.querySelector(".candidate-saved-note")?.textContent, "Entry already found. Do not submit again.");
+  assert.equal(card.querySelector(".candidate-saved-note")?.textContent, "Entry was found during the earlier attempt; some additional fields could not be verified. Check its current state in Spritmonitor. Do not resubmit.");
+  assert.equal(card.querySelector(".proposed-note__label")?.textContent, "Current proposal, not stored entry");
+  assert.equal(card.querySelector(".proposed-note__copy")?.textContent, "Current proposal only. Check the current note in Spritmonitor.");
+  assert.match(card.querySelector(".proposed-note__text")?.textContent || "", /Sensitive note stays out/);
+  assert.ok(mock.requests.some(({ url, method }) => url === "/api/v1/reconciliation" && method === "GET"), "empty mocked readback does not override durable history");
   assert.ok(mock.requests.every(({ url, method }) => url.startsWith("/api/v1/") && method === "GET"), "a fresh preview must not submit another write");
-  assert.doesNotMatch(card.querySelector(".candidate-saved-note")?.textContent || "", /sensitive note/i);
+  assert.doesNotMatch(card.querySelector(".candidate-saved-note")?.textContent || "", /exists now|Entry found in Spritmonitor/i);
+});
+
+test("a fresh preview with durable saved_with_mismatched_details stays historical and write-locked", async () => {
+  const saved = candidate("durable-saved-mismatch", {
+    write_status: { status: "saved_with_mismatched_details" },
+  }, true);
+  const mock = loadMockedApp([saved]);
+  await tick();
+  await tick();
+  mock.document.getElementById("refresh-reconciliation").click();
+  await tick();
+  await tick();
+
+  const card = mock.document.querySelector(".candidate-card");
+  assert.match(card.querySelector(".candidate-badge")?.textContent || "", /Found earlier · differs or unverified/);
+  assert.equal(card.querySelector(".candidate-write"), null, "durable mismatch status disables a manual write after reload");
+  assert.equal(card.querySelector(".candidate-saved-note")?.textContent, "Entry was found during the earlier attempt; some details differed or could not be verified. Check its current state in Spritmonitor. Do not resubmit.");
+  assert.equal(card.querySelector(".proposed-note__label")?.textContent, "Current proposal, not stored entry");
+  assert.match(card.querySelector(".proposed-note__copy")?.textContent || "", /Check the current note in Spritmonitor/);
+  assert.ok(mock.requests.some(({ url, method }) => url === "/api/v1/reconciliation" && method === "GET"), "empty mocked readback does not override durable history");
+  assert.ok(mock.requests.every(({ url, method }) => url.startsWith("/api/v1/") && method === "GET"), "a fresh preview must not submit a write");
+});
+
+test("durable write outcomes stay distinct and never imply a current stored state", async () => {
+  const outcomes = [
+    {
+      status: "succeeded",
+      badge: "Earlier attempt · success",
+      note: "Earlier attempt reported success. Check its current state in Spritmonitor. Do not resubmit.",
+      found: false,
+    },
+    {
+      status: "saved_unverified_details",
+      badge: "Found earlier · unverified",
+      note: "Entry was found during the earlier attempt; some additional fields could not be verified. Check its current state in Spritmonitor. Do not resubmit.",
+      found: true,
+    },
+    {
+      status: "saved_with_mismatched_details",
+      badge: "Found earlier · differs or unverified",
+      note: "Entry was found during the earlier attempt; some details differed or could not be verified. Check its current state in Spritmonitor. Do not resubmit.",
+      found: true,
+    },
+    { status: "unknown", badge: "Write status unknown", note: "Write status remains unknown. Check Spritmonitor's current state before trying again. Do not resubmit.", found: false },
+    { status: "rejected", badge: "Write rejected", note: "The earlier write was rejected. Check Spritmonitor's current state before trying again. Do not resubmit.", found: false },
+    { status: "pending", badge: "Write pending", note: "The earlier write is pending. Check Spritmonitor's current state before trying again. Do not resubmit.", found: false },
+  ];
+
+  for (const outcome of outcomes) {
+    const candidateId = `durable-${outcome.status}`;
+    const mock = loadMockedApp([candidate(candidateId, {
+      proposed_note: "Current TeslaMate preview note, not readback.",
+      write_status: {
+        status: outcome.status,
+        ...(outcome.status === "saved_with_mismatched_details" ? {
+          diagnostic: { mismatched_fields: ["<img src=x onerror=alert(1)>"], unverified_fields: ["charging_power"] },
+        } : {}),
+      },
+    })]);
+    await tick();
+    await tick();
+    mock.document.getElementById("refresh-reconciliation").click();
+    await tick();
+    await tick();
+
+    const card = mock.document.querySelector(".candidate-card");
+    assert.equal(card.querySelector(".candidate-badge")?.textContent, outcome.badge);
+    assert.equal(card.querySelector(".candidate-saved-note")?.textContent, outcome.note);
+    assert.equal(card.querySelector(".candidate-write"), null, `${outcome.status} must not offer another write`);
+    assert.equal(card.querySelector(".proposed-note__label")?.textContent, "Current proposal, not stored entry");
+    assert.equal(card.querySelector(".proposed-note__text")?.textContent, "Current TeslaMate preview note, not readback.");
+    assert.equal(card.querySelector(".proposed-note__copy")?.textContent, outcome.found
+      ? "Current proposal only. Check the current note in Spritmonitor."
+      : "This is preview text only. Check Spritmonitor before trying again.");
+    assert.ok(mock.requests.some(({ url, method }) => url === "/api/v1/reconciliation" && method === "GET"), "empty mocked readback does not override the write outcome");
+    assert.equal(card.querySelector("img"), null, "durable diagnostics are not interpreted as markup");
+    assert.doesNotMatch(card.querySelector(".candidate-saved-note")?.textContent || "", /charging_power|mismatched_fields/i);
+    assert.ok(mock.requests.every(({ url, method }) => url.startsWith("/api/v1/") && method === "GET"), "historical statuses only load read endpoints");
+  }
 });
 
 test("entry type uses only the backend proposal in cards and both confirmation flows", async () => {

@@ -130,7 +130,8 @@ _WRITE_DIAGNOSTIC_CODES = frozenset({
     "response_invalid_errors_type", "response_invalid_errors_value", "response_not_object",
     "response_contradictory_success", "response_contradictory_error",
     "invalid_json", "http_error", "invalid_http_status", "transport_timeout", "transport_error",
-    "readback_confirmed", "readback_unconfirmed", "saved_unverified_details", "legacy_unknown",
+    "readback_confirmed", "readback_unconfirmed", "saved_unverified_details",
+    "saved_with_mismatched_details", "legacy_unknown",
 })
 _WRITE_VALUE_TYPE_LABELS = frozenset({"null", "boolean", "integer", "number", "string", "object", "array", "other"})
 _READBACK_STAGE_ALLOWLIST = frozenset({
@@ -262,6 +263,13 @@ def _diagnostic_from_journal(detail: Any) -> dict[str, Any]:
     }) if isinstance(raw_unverified, list) else []
     if unverified:
         result["unverified_fields"] = unverified
+    raw_mismatches = stored.get("mismatch_fields")
+    mismatches = sorted({
+        field for field in raw_mismatches
+        if isinstance(field, str) and field in _READBACK_MISMATCH_FIELD_ALLOWLIST
+    }) if isinstance(raw_mismatches, list) else []
+    if mismatches:
+        result["mismatch_fields"] = mismatches
     readback_stage = stored.get("readback_stage")
     if isinstance(readback_stage, str) and readback_stage in _READBACK_STAGE_ALLOWLIST:
         result["readback_stage"] = readback_stage
@@ -351,6 +359,7 @@ class Settings:
     measurement_source: str = ""
     include_charge_location: bool = False
     include_charge_position: bool = False
+    include_session_ids_in_note: bool = False
     gps_excluded_location_names: str = ""
 
     @classmethod
@@ -386,6 +395,7 @@ class Settings:
             measurement_source=os.getenv("MEASUREMENT_SOURCE", "").strip(),
             include_charge_location=boolean("INCLUDE_CHARGE_LOCATION"),
             include_charge_position=boolean("INCLUDE_CHARGE_POSITION"),
+            include_session_ids_in_note=boolean("INCLUDE_SESSION_IDS_IN_NOTE"),
             gps_excluded_location_names=os.getenv("GPS_EXCLUDED_LOCATION_NAMES", ""),
         )
 
@@ -394,6 +404,7 @@ class Settings:
         _configured_measurement_source(self.measurement_source)
         _configured_include_charge_location(self.include_charge_location)
         _configured_include_charge_position(self.include_charge_position)
+        _configured_include_session_ids_in_note(self.include_session_ids_in_note)
         _configured_gps_excluded_location_names(self.gps_excluded_location_names)
         if not self.teslamate_url:
             raise SyncError("TESLAMATE_API_URL is required")
@@ -457,6 +468,12 @@ def _configured_include_charge_location(enabled: bool) -> bool:
 def _configured_include_charge_position(enabled: bool) -> bool:
     if type(enabled) is not bool:
         raise SyncError("INCLUDE_CHARGE_POSITION must be true or false")
+    return enabled
+
+
+def _configured_include_session_ids_in_note(enabled: bool) -> bool:
+    if type(enabled) is not bool:
+        raise SyncError("INCLUDE_SESSION_IDS_IN_NOTE must be true or false")
     return enabled
 
 
@@ -864,7 +881,7 @@ _READBACK_OPTIONAL_FIELDS = {
     "attributes": ("attributes", "exact"),
     "streets": ("streets", "exact"),
     "location": ("location", "exact"),
-    "position": ("position", "exact"),
+    "position": ("position", "coordinates"),
 }
 _READBACK_UNMAPPED_WRITE_FIELDS = frozenset({
     # The official fueling read schema has no pricetype property. Do not infer it from
@@ -878,12 +895,12 @@ _READBACK_UNVERIFIED_FIELD_ALLOWLIST = frozenset({
 
 
 def _readback_verification(fueling: dict[str, Any], values: dict[str, Any]
-                           ) -> tuple[bool, list[str], str | None, str | None]:
+                           ) -> tuple[bool, list[str], list[str], str | None, str | None]:
     """Check core fields exactly and report optional/unmapped data as unverified."""
     mapped_fields = set(_READBACK_REQUIRED_FIELDS) | set(_READBACK_OPTIONAL_FIELDS)
     unknown_fields = set(values) - mapped_fields - _READBACK_UNMAPPED_WRITE_FIELDS
     if unknown_fields:
-        return False, [], "postfetch_failed", None
+        return False, [], [], "postfetch_failed", None
 
     def matches(expected: Any, actual: Any, comparison: str) -> bool:
         if comparison == "integer":
@@ -913,13 +930,14 @@ def _readback_verification(fueling: dict[str, Any], values: dict[str, Any]
 
     for request_key, (response_key, comparison) in _READBACK_REQUIRED_FIELDS.items():
         if request_key not in values:
-            return False, [], "core_field_missing", response_key
+            return False, [], [], "core_field_missing", response_key
         if response_key not in fueling or fueling[response_key] is None:
-            return False, [], "core_field_missing", response_key
+            return False, [], [], "core_field_missing", response_key
         expected, actual = values[request_key], fueling[response_key]
         if not matches(expected, actual, comparison):
-            return False, [], "core_field_mismatch", response_key
+            return False, [], [], "core_field_mismatch", response_key
     unverified_fields = sorted(_READBACK_UNMAPPED_WRITE_FIELDS.intersection(values))
+    mismatched_fields: list[str] = []
     for request_key, (response_key, comparison) in _READBACK_OPTIONAL_FIELDS.items():
         if request_key not in values:
             continue
@@ -927,28 +945,73 @@ def _readback_verification(fueling: dict[str, Any], values: dict[str, Any]
             if response_key in _READBACK_UNVERIFIED_FIELD_ALLOWLIST:
                 unverified_fields.append(response_key)
                 continue
-            return False, [], "optional_field_mismatch", response_key
+            return False, [], [], "optional_field_mismatch", response_key
         expected, actual = values[request_key], fueling[response_key]
+        if comparison == "coordinates":
+            coordinate_match = _position_readback_matches(expected, actual)
+            if coordinate_match is None:
+                unverified_fields.append(response_key)
+            elif not coordinate_match:
+                mismatched_fields.append(response_key)
+            continue
         if not matches(expected, actual, comparison):
-            return False, [], "optional_field_mismatch", response_key
-    return True, sorted(set(unverified_fields)), None, None
+            mismatched_fields.append(response_key)
+    mismatched_fields = sorted(set(mismatched_fields))
+    return (True, mismatched_fields, sorted(set(unverified_fields)),
+            "optional_field_mismatch" if mismatched_fields else None,
+            mismatched_fields[0] if mismatched_fields else None)
+
+
+def _position_readback_matches(expected: Any, actual: Any) -> bool | None:
+    """Return equal/different only for two valid coordinates; otherwise return unverifiable."""
+    coordinate_pattern = r"[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*,[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*"
+
+    def parse(value: Any) -> tuple[Decimal, Decimal] | None:
+        if not isinstance(value, str):
+            return None
+        match = re.fullmatch(coordinate_pattern, value)
+        if match is None:
+            return None
+        try:
+            latitude, longitude = Decimal(match.group(1)), Decimal(match.group(2))
+        except InvalidOperation:
+            return None
+        if (not latitude.is_finite() or not longitude.is_finite()
+                or not Decimal("-90") <= latitude <= Decimal("90")
+                or not Decimal("-180") <= longitude <= Decimal("180")):
+            return None
+        return latitude, longitude
+
+    expected_coordinates = parse(expected)
+    actual_coordinates = parse(actual)
+    if expected_coordinates is None or actual_coordinates is None:
+        return None
+    return actual_coordinates == expected_coordinates
 
 
 def _readback_matches(fueling: dict[str, Any], values: dict[str, Any]) -> bool:
     """Return true only when every transmitted field is fully verified."""
-    matches, unverified_fields, _stage, _field = _readback_verification(fueling, values)
-    return matches and not unverified_fields
+    matches, mismatched_fields, unverified_fields, _stage, _field = _readback_verification(fueling, values)
+    return matches and not mismatched_fields and not unverified_fields
 
 
 def _readback_diagnostic(diagnostic: dict[str, Any], *, status: str,
                          unverified_fields: list[str] | None = None,
-                         stage: str | None = None, mismatch_field: str | None = None) -> dict[str, Any]:
+                         stage: str | None = None, mismatch_field: str | None = None,
+                         mismatch_fields: list[str] | None = None) -> dict[str, Any]:
     safe = _diagnostic_from_journal(json.dumps(diagnostic))
-    safe["code"] = status if status in {"readback_confirmed", "readback_unconfirmed", "saved_unverified_details"} else "readback_unconfirmed"
+    safe["code"] = status if status in {
+        "readback_confirmed", "readback_unconfirmed", "saved_unverified_details",
+        "saved_with_mismatched_details",
+    } else "readback_unconfirmed"
     fields = sorted({field for field in (unverified_fields or [])
                      if isinstance(field, str) and field in _READBACK_UNVERIFIED_FIELD_ALLOWLIST})
     if fields:
         safe["unverified_fields"] = fields
+    mismatches = sorted({field for field in (mismatch_fields or [])
+                         if isinstance(field, str) and field in _READBACK_MISMATCH_FIELD_ALLOWLIST})
+    if mismatches:
+        safe["mismatch_fields"] = mismatches
     if isinstance(stage, str) and stage in _READBACK_STAGE_ALLOWLIST:
         safe["readback_stage"] = stage
     if isinstance(mismatch_field, str) and mismatch_field in _READBACK_MISMATCH_FIELD_ALLOWLIST:
@@ -1715,7 +1778,8 @@ def _fueling_type(end_percent: Any) -> str:
     return "full" if type(end_percent) is int and end_percent == 100 else "notfull"
 
 
-def _entry_notes(candidate: dict[str, Any]) -> tuple[str, str]:
+def _entry_notes(candidate: dict[str, Any], include_session_ids: bool = False, *,
+                 session_ids_complete: bool = True) -> tuple[str, str]:
     sessions = candidate.get("sessions", [])
     start_soc = None
     session_starts = [
@@ -1732,10 +1796,37 @@ def _entry_notes(candidate: dict[str, Any]) -> tuple[str, str]:
                if start_soc is not None and end_soc is not None
                else "battery percentages unavailable")
     prefix = f"Added by TeslaMate-Spritmonitor Sync | {battery}"
+    if include_session_ids:
+        ordered_ids = _chronological_session_ids(sessions) if session_ids_complete is True else None
+        if ordered_ids is None:
+            prefix += " | TeslaMate session IDs omitted (complete canonical IDs and chronological order unavailable)"
+        else:
+            prefix += " | TeslaMate session IDs: " + ", ".join(ordered_ids)
     return (
         f"{prefix} | estimated used energy",
         f"{prefix} | energy and price totals confirmed manually",
     )
+
+
+def _chronological_session_ids(sessions: Any) -> list[str] | None:
+    """Return every session ID in chronological order, or fail closed for the whole list."""
+    if not isinstance(sessions, list) or not sessions:
+        return None
+    ordered: list[tuple[datetime, str]] = []
+    seen: set[str] = set()
+    for session in sessions:
+        if not isinstance(session, dict):
+            return None
+        identifier = _canonical_spritmonitor_id(session.get("charge_id"))
+        start = _explicit_charge_datetime(session.get("start_date"))
+        if identifier is None or start is None or identifier in seen:
+            return None
+        seen.add(identifier)
+        ordered.append((start, identifier))
+    # Canonical decimal IDs have no leading zeroes, so length then lexical order
+    # gives a stable numeric tie-break without imposing a guessed ID-size limit.
+    ordered.sort(key=lambda item: (item[0], len(item[1]), item[1]))
+    return [identifier for _, identifier in ordered]
 
 
 def _charge_location_proposal(sessions: list[dict[str, Any]], enabled: bool) -> tuple[str | None, str]:
@@ -1873,6 +1964,7 @@ def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
         "location": candidate.get("location"),
         "location_reason": candidate.get("location_reason"),
         "include_charge_location": settings.include_charge_location,
+        "include_session_ids_in_note": settings.include_session_ids_in_note,
         "position": candidate.get("position"),
         "position_reason": candidate.get("position_reason"),
         "position_context": candidate.get("position_context"),
@@ -1938,6 +2030,9 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
     measurement_source = _configured_measurement_source(settings.measurement_source)
     include_charge_location = _configured_include_charge_location(settings.include_charge_location)
     include_charge_position = _configured_include_charge_position(settings.include_charge_position)
+    include_session_ids_in_note = _configured_include_session_ids_in_note(
+        settings.include_session_ids_in_note,
+    )
     excluded_position_names = _configured_gps_excluded_location_names(settings.gps_excluded_location_names)
     if not currency_configured:
         warnings.append("Set TESLAMATE_COST_CURRENCY and SPRITMONITOR_CURRENCY_ID explicitly; currency is never inferred.")
@@ -2153,7 +2248,10 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         group["status"] = "eligible_for_explicit_write" if not reasons else "review_required"
         group["reasons"] = reasons
         group["fueling_type"] = _fueling_type(group.get("end_percent"))
-        group["proposed_note"], group["manual_note"] = _entry_notes(group)
+        group["proposed_note"], group["manual_note"] = _entry_notes(
+            group, include_session_ids=include_session_ids_in_note,
+            session_ids_complete=not invalid_groups_exist,
+        )
         group["write_fingerprint"] = _write_fingerprint(group, settings)
         # Historical and boundary groups already represented by Spritmonitor do not
         # block new work. An unresolved candidate after that boundary must block later
@@ -2167,6 +2265,7 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         "measurement_source": measurement_source,
         "include_charge_location": include_charge_location,
         "include_charge_position": include_charge_position,
+        "include_session_ids_in_note": include_session_ids_in_note,
         "cost_contract": {
             "source": "TeslaMate charge cost",
             "aggregation": "sum every completed session at the rounded odometer; no partial sums",
@@ -2579,6 +2678,7 @@ class Synchronizer:
         if readback_diagnostic is not None:
             response_id = _canonical_spritmonitor_id(readback_id)
             confirmed_readback = False
+            mismatched_fields: list[str] = []
             unverified_fields: list[str] = []
             readback_stage: str | None = None
             mismatch_field: str | None = None
@@ -2596,26 +2696,28 @@ class Synchronizer:
                     if readback_entry is None:
                         readback_stage = "id_missing_from_readback"
                     else:
-                        confirmed_readback, unverified_fields, readback_stage, mismatch_field = (
-                            _readback_verification(readback_entry, values)
-                        )
+                        (confirmed_readback, mismatched_fields, unverified_fields,
+                         readback_stage, mismatch_field) = _readback_verification(readback_entry, values)
                 except Exception:
                     confirmed_readback = False
+                    mismatched_fields = []
                     unverified_fields = []
                     readback_stage = "postfetch_failed"
                     mismatch_field = None
             diagnostic_status = (
+                "saved_with_mismatched_details" if confirmed_readback and mismatched_fields else
                 "readback_confirmed" if confirmed_readback and not unverified_fields else
                 "saved_unverified_details" if confirmed_readback else
                 "readback_unconfirmed"
             )
             diagnostic = _readback_diagnostic(
                 readback_diagnostic, status=diagnostic_status, unverified_fields=unverified_fields,
-                stage=readback_stage, mismatch_field=mismatch_field,
+                stage=readback_stage, mismatch_field=mismatch_field, mismatch_fields=mismatched_fields,
             )
             if confirmed_readback:
                 outcome = "succeeded"
                 readback_write_status = (
+                    "saved_with_mismatched_details" if mismatched_fields else
                     "saved_unverified_details" if unverified_fields else "succeeded"
                 )
             else:

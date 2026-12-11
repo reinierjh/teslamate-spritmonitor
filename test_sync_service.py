@@ -14,7 +14,8 @@ from sync_service import (Settings, StateStore, SpritmonitorApi, SpritmonitorWri
                           SpritmonitorWriteReadback, SyncError, Synchronizer, TeslaMateApi,
                           StrictAllowedHostMiddleware, UnsafeWrite, build_preview, build_reconciliation,
                           make_groups, _canonical_spritmonitor_id, _diagnostic_from_journal, _readback_matches,
-                          _write_response_diagnostic, _write_values)
+                          _position_readback_matches, _write_response_diagnostic, _write_values,
+                          _entry_notes)
 
 
 def settings(tmp_path):
@@ -390,6 +391,140 @@ def test_manual_write_uses_manual_note_and_note_fingerprint_binds_soc_inputs(tmp
     assert "energy and price totals confirmed manually" in sent["note"]
     assert "estimated used energy" not in sent["note"]
     assert "1" not in sent["note"] and "Residence Geofence" not in sent["note"]
+
+
+def test_session_ids_are_private_by_default_and_normal_note_matches_write(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(27, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row.update(address="Private Residence", latitude=52.1, longitude=4.3)
+    historical_note = "Existing note must remain untouched"
+    sm = FakeSpritmonitor([{
+        "id": 8, "date": "30.04.2026", "odometer": 49900, "note": historical_note,
+    }])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([row]), sm)
+
+    item = sync.preview()["items"][0]
+    assert cfg.include_session_ids_in_note is False
+    assert item["proposed_note"] == (
+        "Added by TeslaMate-Spritmonitor Sync | battery percentages unavailable | estimated used energy"
+    )
+    sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes[0]["note"] == item["proposed_note"]
+    assert sm._fuelings[0]["note"] == historical_note
+    assert "27" not in sm.writes[0]["note"]
+    assert "Private Residence" not in sm.writes[0]["note"]
+    assert "52.1" not in sm.writes[0]["note"]
+
+
+def test_opted_in_normal_note_includes_single_id_without_other_session_data(tmp_path):
+    cfg = replace(settings(tmp_path), include_session_ids_in_note=True)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(27, "2026-05-01T09:00:00+02:00", 50000, 10)
+    row.update(address="Private Residence", latitude=52.1, longitude=4.3)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([row]), sm)
+
+    item = sync.preview()["items"][0]
+    assert item["proposed_note"] == (
+        "Added by TeslaMate-Spritmonitor Sync | battery percentages unavailable | "
+        "TeslaMate session IDs: 27 | estimated used energy"
+    )
+    assert item["manual_note"].endswith("TeslaMate session IDs: 27 | energy and price totals confirmed manually")
+    sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes[0]["note"] == item["proposed_note"]
+    assert "Private Residence" not in sm.writes[0]["note"]
+    assert "52.1" not in sm.writes[0]["note"]
+
+
+def test_opted_in_manual_note_includes_all_ids_in_chronological_order(tmp_path):
+    cfg = replace(settings(tmp_path), include_session_ids_in_note=True)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    later = charge(2, "2026-05-01T12:00:00+02:00", 50000, 10)
+    earlier = charge(10, "2026-05-01T09:00:00+02:00", 50000, 11)
+    earlier.update(address="Private Residence", latitude=52.1, longitude=4.3)
+    later.update(address="Private Residence", latitude=52.1, longitude=4.3)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([later, earlier]), sm)
+
+    item = sync.preview()["items"][0]
+    assert "TeslaMate session IDs: 10, 2" in item["proposed_note"]
+    assert "TeslaMate session IDs: 10, 2" in item["manual_note"]
+    sync.write(item["candidate_id"], item["write_fingerprint"], True, {
+        "quantity_kwh": 21, "price": 10, "confirmed": True,
+    })
+    assert sm.writes[0]["note"] == item["manual_note"]
+    assert "Private Residence" not in sm.writes[0]["note"]
+    assert "52.1" not in sm.writes[0]["note"]
+
+
+def test_session_id_note_opt_in_change_invalidates_stale_preview_before_write(tmp_path):
+    cfg = replace(settings(tmp_path), include_session_ids_in_note=True)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([
+        charge(27, "2026-05-01T09:00:00+02:00", 50000, 10),
+    ]), sm)
+    item = sync.preview()["items"][0]
+    sync.settings = replace(cfg, include_session_ids_in_note=False)
+
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes == []
+    assert store.write_status(item["candidate_id"]) is None
+
+
+@pytest.mark.parametrize("session", [
+    {"start_date": "2026-05-01T09:00:00+02:00"},
+    {"charge_id": None, "start_date": "2026-05-01T09:00:00+02:00"},
+    {"charge_id": True, "start_date": "2026-05-01T09:00:00+02:00"},
+    {"charge_id": 0, "start_date": "2026-05-01T09:00:00+02:00"},
+    {"charge_id": "01", "start_date": "2026-05-01T09:00:00+02:00"},
+    {"charge_id": "1.0", "start_date": "2026-05-01T09:00:00+02:00"},
+    {"charge_id": 1, "start_date": "2026-05-01T09:00:00"},
+])
+def test_opted_in_notes_omit_entire_id_list_when_any_id_or_ordering_is_invalid(session):
+    notes = _entry_notes({"sessions": [
+        {"charge_id": 9, "start_date": "2026-05-01T08:00:00+02:00"}, session,
+    ]}, include_session_ids=True)
+
+    for note in notes:
+        assert "TeslaMate session IDs omitted (complete canonical IDs and chronological order unavailable)" in note
+        assert "TeslaMate session IDs: 9" not in note
+
+
+def test_missing_charge_id_in_invalid_source_row_never_produces_an_incomplete_note_list(tmp_path):
+    cfg = replace(settings(tmp_path), include_session_ids_in_note=True)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    valid = charge(27, "2026-05-01T09:00:00+02:00", 50000, 10)
+    missing_id = charge(None, "2026-05-01T10:00:00+02:00", 50000, 10)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, FakeTeslaMate([valid, missing_id]), sm).preview()["items"][0]
+
+    assert "TeslaMate session IDs omitted (complete canonical IDs and chronological order unavailable)" in item[
+        "proposed_note"
+    ]
+    assert "TeslaMate session IDs: 27" not in item["proposed_note"]
+
+
+def test_session_id_note_does_not_truncate_canonical_ids_or_guess_a_length_limit():
+    long_id = "9" * 80
+    note = _entry_notes({"sessions": [
+        {"charge_id": long_id, "start_date": "2026-05-01T09:00:00+02:00"},
+    ]}, include_session_ids=True)[0]
+
+    assert f"TeslaMate session IDs: {long_id}" in note
 
 
 @pytest.mark.parametrize(("start_soc", "end_soc"), [
@@ -1004,6 +1139,22 @@ def test_readback_numeric_strings_use_strict_exact_decimal_normalization():
     assert not _readback_matches(dict(record, quantity=True), values)
 
 
+@pytest.mark.parametrize(("actual", "expected_comparison"), [
+    (" 12.3000 , 45.6700 ", True),
+    ("12.3001,45.6700", False),
+    ("91,45.67", None),
+    ("12.3,181", None),
+    ("NaN,45.67", None),
+    ("1e1,45.67", None),
+    ("", None),
+    ("  ", None),
+    ("12.3;45.67", None),
+    (True, None),
+])
+def test_position_readback_is_three_valued_for_exact_valid_coordinates(actual, expected_comparison):
+    assert _position_readback_matches("12.3,45.67", actual) is expected_comparison
+
+
 def test_readback_diagnostic_stage_and_field_are_strictly_allowlisted():
     safe_base = {
         "code": "readback_unconfirmed", "http_status": 200, "response_type": "object",
@@ -1089,29 +1240,42 @@ def test_ambiguous_prewrite_snapshot_aborts_without_a_mutation(tmp_path, fueling
     assert store.write_status(item["candidate_id"]) is None
 
 
-@pytest.mark.parametrize(("mutation", "expected_stage", "expected_field"), [
-    (lambda entry: entry.__setitem__("cost", "9.99"), "core_field_mismatch", "cost"),
-    (lambda entry: entry.__setitem__("quantity", "9.99"), "core_field_mismatch", "quantity"),
-    (lambda entry: entry.__setitem__("note", "different private note"), "optional_field_mismatch", "note"),
-    (lambda entry: entry.__setitem__("attributes", "summer tires"), "optional_field_mismatch", "attributes"),
-    (lambda entry: entry.pop("cost"), "core_field_missing", "cost"),
+@pytest.mark.parametrize(("mutation", "expected_stage", "expected_field", "expected_status"), [
+    (lambda entry: entry.__setitem__("cost", "9.99"), "core_field_mismatch", "cost", "unknown"),
+    (lambda entry: entry.__setitem__("quantity", "9.99"), "core_field_mismatch", "quantity", "unknown"),
+    (lambda entry: entry.__setitem__("note", "different private note"), "optional_field_mismatch", "note",
+     "saved_with_mismatched_details"),
+    (lambda entry: entry.__setitem__("attributes", "summer tires"), "optional_field_mismatch", "attributes",
+     "saved_with_mismatched_details"),
+    (lambda entry: entry.pop("cost"), "core_field_missing", "cost", "unknown"),
 ])
 def test_id_only_readback_mismatch_has_safe_stage_and_field_then_locks(tmp_path, mutation,
-                                                                      expected_stage, expected_field):
+                                                                      expected_stage, expected_field,
+                                                                      expected_status):
     sm = FakeSpritmonitorReadback({"id": "123"}, mutate=mutation, fuelings=[
         {"id": 8, "date": "30.04.2026", "odometer": 49900},
     ])
     sync, store = make_write_sync(tmp_path, sm)
     item = sync.preview()["items"][0]
 
-    with pytest.raises(SyncError, match="outcome is uncertain"):
-        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    if expected_status == "unknown":
+        with pytest.raises(SyncError, match="outcome is uncertain"):
+            sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    else:
+        result = sync.write(item["candidate_id"], item["write_fingerprint"], True)
+        assert result["status"] == expected_status
 
-    assert store.write_status(item["candidate_id"])["status"] == "unknown"
+    assert store.write_status(item["candidate_id"])["status"] == expected_status
     diagnostic = store.write_status(item["candidate_id"])["diagnostic"]
-    assert diagnostic["code"] == "readback_unconfirmed"
+    assert diagnostic["code"] == (
+        "readback_unconfirmed" if expected_status == "unknown" else "saved_with_mismatched_details"
+    )
     assert diagnostic["readback_stage"] == expected_stage
     assert diagnostic["mismatch_field"] == expected_field
+    if expected_status == "saved_with_mismatched_details":
+        assert diagnostic["mismatch_fields"] == [expected_field]
+    else:
+        assert "mismatch_fields" not in diagnostic
     assert len(sm.writes) == 1
 
 
@@ -1422,6 +1586,23 @@ def test_charge_position_settings_default_off_and_load_local_exclusions(monkeypa
     cfg = Settings.from_env()
     assert cfg.include_charge_position is True
     assert cfg.gps_excluded_location_names == "Private Base,Family Place"
+
+
+def test_session_id_note_setting_defaults_off_and_loads_explicit_opt_in(monkeypatch):
+    monkeypatch.delenv("INCLUDE_SESSION_IDS_IN_NOTE", raising=False)
+    assert Settings.from_env().include_session_ids_in_note is False
+    monkeypatch.setenv("INCLUDE_SESSION_IDS_IN_NOTE", "true")
+    assert Settings.from_env().include_session_ids_in_note is True
+    monkeypatch.setenv("INCLUDE_SESSION_IDS_IN_NOTE", "")
+    with pytest.raises(SyncError, match="INCLUDE_SESSION_IDS_IN_NOTE"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize("value", ["yes", "1", "on", "sometimes"])
+def test_session_id_note_flag_rejects_non_boolean_environment_values(monkeypatch, value):
+    monkeypatch.setenv("INCLUDE_SESSION_IDS_IN_NOTE", value)
+    with pytest.raises(SyncError, match="INCLUDE_SESSION_IDS_IN_NOTE"):
+        Settings.from_env()
 
 
 @pytest.mark.parametrize("value", ["yes", "1", "on", "sometimes"])
@@ -2537,13 +2718,35 @@ def test_real_http_200_id_only_write_result_keeps_id_transient_for_readback():
     assert session.calls[0][1]["allow_redirects"] is False
 
 
-@pytest.mark.parametrize(("wire_quantity", "expected_status", "expected_stage"), [
-    ("0.10000000000000001", "unknown", "core_field_mismatch"),
-    ("0.1", "saved_unverified_details", None),
+@pytest.mark.parametrize(("wire_quantity", "wire_position", "note_mismatch", "expected_status",
+                         "expected_stage", "expected_mismatch_field", "expected_mismatch_fields",
+                         "expected_unverified_fields"), [
+    ("0.10000000000000001", " 12.3000 , 45.6700 ", False, "unknown",
+     "core_field_mismatch", "quantity", [], []),
+    ("0.1", " 12.3000 , 45.6700 ", False, "saved_unverified_details",
+     None, None, [], ["pricetype"]),
+    ("0.1", "12.3001,45.6700", False, "saved_with_mismatched_details",
+     "optional_field_mismatch", "position", ["position"], ["pricetype"]),
+    ("0.1", "1e1,45.67", False, "saved_unverified_details",
+     None, None, [], ["position", "pricetype"]),
+    ("0.1", "", False, "saved_unverified_details",
+     None, None, [], ["position", "pricetype"]),
+    ("0.1", "12.3;45.67", False, "saved_unverified_details",
+     None, None, [], ["position", "pricetype"]),
+    ("0.1", "91,45.67", False, "saved_unverified_details",
+     None, None, [], ["position", "pricetype"]),
+    ("0.1", None, False, "saved_unverified_details",
+     None, None, [], ["position", "pricetype"]),
+    ("0.1", "1e1,45.67", True, "saved_with_mismatched_details",
+     "optional_field_mismatch", "note", ["note"], ["position", "pricetype"]),
+    ("0.1", "12.3001,45.6700", True, "saved_with_mismatched_details",
+     "optional_field_mismatch", "note", ["note", "position"], ["pricetype"]),
 ])
-def test_synchronizer_real_client_preserves_wire_decimal_and_locks(tmp_path, wire_quantity,
-                                                                  expected_status, expected_stage):
-    cfg = settings(tmp_path)
+def test_synchronizer_real_client_preserves_wire_values_and_locks(
+        tmp_path, wire_quantity, wire_position, note_mismatch, expected_status, expected_stage,
+        expected_mismatch_field, expected_mismatch_fields, expected_unverified_fields):
+    cfg = replace(settings(tmp_path), include_charge_position=True,
+                  gps_excluded_location_names="Home")
     initial_fuelings = [{"id": 8, "date": "30.04.2026", "odometer": 49900}]
     mutation_params = {}
 
@@ -2564,8 +2767,9 @@ def test_synchronizer_real_client_preserves_wire_decimal_and_locks(tmp_path, wir
             "quantityunitid": int(params["quantityunitid"]),
             "cost": str(params["price"]), "currencyid": int(params["currencyid"]),
             "attributes": params.get("attributes"), "charging_duration": None,
-            "charging_power": None, "location": None, "note": params.get("note"),
-            "percent": None, "position": None, "streets": None,
+            "charging_power": None, "location": None,
+            "note": "different private note" if note_mismatch else params.get("note"),
+            "percent": None, "position": wire_position, "streets": None,
         }
 
     def respond(url, kwargs):
@@ -2595,28 +2799,37 @@ def test_synchronizer_real_client_preserves_wire_decimal_and_locks(tmp_path, wir
     store = StateStore(cfg.database_path)
     store.set_tire(date(2026, 1, 1), "wintertires")
     store.set_trailer_day(date(2026, 5, 1), False)
-    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 0.1)])
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 0.1)
+    row.update(address="Public charging location", latitude=12.3, longitude=45.67)
+    tm = FakeTeslaMate([row])
     sync = Synchronizer(cfg, store, tm, sm)
     candidate = sync.preview()["items"][0]
+    assert candidate["position"] == "12.3,45.67"
 
     if expected_status == "unknown":
         with pytest.raises(SyncError, match="outcome is uncertain"):
-            sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
+            sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True, include_position=True)
         result = {
             "status": "unknown",
             "diagnostic": store.write_status(candidate["candidate_id"])["diagnostic"],
         }
     else:
-        result = sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
+        result = sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True,
+                            include_position=True)
 
     assert result["status"] == expected_status
-    if expected_status == "saved_unverified_details":
-        assert result["diagnostic"]["unverified_fields"] == ["pricetype"]
-        assert result["diagnostic"]["code"] == "saved_unverified_details"
+    diagnostic = result["diagnostic"]
+    if expected_status == "unknown":
+        assert diagnostic["code"] == "readback_unconfirmed"
     else:
-        assert result["diagnostic"]["code"] == "readback_unconfirmed"
-        assert result["diagnostic"]["readback_stage"] == expected_stage
-        assert result["diagnostic"]["mismatch_field"] == "quantity"
+        assert diagnostic["code"] == expected_status
+    assert diagnostic.get("unverified_fields", []) == expected_unverified_fields
+    if expected_stage:
+        assert diagnostic["readback_stage"] == expected_stage
+    if expected_mismatch_field:
+        assert diagnostic["mismatch_field"] == expected_mismatch_field
+    if expected_mismatch_fields:
+        assert diagnostic["mismatch_fields"] == expected_mismatch_fields
     status = store.write_status(candidate["candidate_id"])
     assert status["status"] == expected_status
     assert status["diagnostic"]["code"] == result["diagnostic"]["code"]
@@ -2628,6 +2841,9 @@ def test_synchronizer_real_client_preserves_wire_decimal_and_locks(tmp_path, wir
     ][0]
     mutation_call = next(call for call in session.calls if call[0].endswith("/fueling.json"))
     assert "tank_id" not in mutation_call[1]["params"]  # tank ID is in the path, not a query field
+    assert mutation_call[1]["params"]["position"] == "12.3,45.67"
+    assert mutation_call[1]["headers"]["Authorization"] == "Bearer test-bearer"
+    assert mutation_call[1]["headers"]["APPLICATION-ID"] == "test-app"
     readback = recorded_fueling()
     assert set(readback) == {
         "id", "tankid", "date", "odometer", "trip", "quantity", "type", "fuelsortid",
@@ -2641,9 +2857,13 @@ def test_synchronizer_real_client_preserves_wire_decimal_and_locks(tmp_path, wir
     assert isinstance(jsonable_encoder(sync.reconciliation()), dict)
     safe = json.dumps({"response": result, "journal": status})
     assert "123" not in safe
+    if isinstance(wire_position, str) and wire_position:
+        assert wire_position not in safe
+    assert "Public charging location" not in safe
+    assert "different private note" not in safe
     calls_before_retry = len(session.calls)
     with pytest.raises(UnsafeWrite, match="already been attempted"):
-        sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
+        sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True, include_position=True)
     assert len(session.calls) == calls_before_retry
     assert sum(call[0].endswith("/fueling.json") for call in session.calls) == 1
 
