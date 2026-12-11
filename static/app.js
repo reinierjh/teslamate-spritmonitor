@@ -8,6 +8,10 @@
     preview: null,
     reconciliation: null,
     reconciliationLoading: false,
+    reconciliationVisibleCount: 0,
+    previewOrderedItems: [],
+    previewVisibleCount: 0,
+    reconciliationList: null,
     tyres: [],
     trailerDays: [],
     settingsTokenLoaded: "",
@@ -18,6 +22,7 @@
     savedUnverifiedCandidateKeys: new Set(),
     writing: false,
   };
+  const PAGE_SIZE = 25;
 
   const el = (id) => document.getElementById(id);
   const appMessage = el("app-message");
@@ -267,28 +272,75 @@
     updateTokenUi();
   }
 
+  function warningText(value) {
+    return String(value);
+  }
+
+  function previewWarningAction(reason) {
+    const text = warningText(reason);
+    if (text.includes("price/currency are omitted")) {
+      return "Costs and currency are unavailable from this source. Enter a verified total yourself; blank or zero is not confirmed as €0.";
+    }
+    if (costReasonTranslation(text)) {
+      return "Writing is blocked until the full charging cost and currency are clear.";
+    }
+    if (text.includes("unknown id, date, or odometer")) {
+      return "Writing is blocked until the Spritmonitor history is checked.";
+    }
+    if (text.includes("odometers do not increase with entry dates")) {
+      return "Writing is blocked until the date and odometer order is checked.";
+    }
+    if (text.includes("Latest existing entry is a boundary")) {
+      return "Review same-date or same-odometer sessions manually before writing.";
+    }
+    return "Review this note before writing.";
+  }
+
+  function renderWarningSummary(warnings, boundaryReason = null) {
+    const entries = warnings.map((original) => ({ original: warningText(original) }));
+    if (boundaryReason !== null && boundaryReason !== undefined && String(boundaryReason)) {
+      entries.push({ original: warningText(boundaryReason) });
+    }
+    if (!entries.length) return null;
+
+    const grouped = new Map();
+    entries.forEach(({ original }) => grouped.set(original, (grouped.get(original) || 0) + 1));
+    const actions = [...new Set(entries.map(({ original }) => previewWarningAction(original)))];
+    const summary = element("section", "preview-warning-summary");
+    summary.setAttribute("aria-label", "Preview warnings");
+
+    const heading = element("div", "preview-warning-summary__heading");
+    heading.append(
+      element("span", "preview-warning-summary__mark", "!"),
+      element("h3", "preview-warning-summary__title", `${numberLabel(entries.length)} ${entries.length === 1 ? "warning" : "warnings"}`),
+    );
+    summary.append(heading);
+
+    const actionList = element("ul", "preview-warning-summary__actions");
+    actions.forEach((action) => actionList.append(element("li", "", action)));
+    summary.append(actionList);
+
+    const details = element("details", "preview-warning-summary__details");
+    details.append(element("summary", "", `Technical background · ${numberLabel(entries.length)} ${entries.length === 1 ? "message" : "messages"}`));
+    const list = element("ul", "preview-warning-summary__sources");
+    grouped.forEach((count, original) => {
+      const item = element("li", "");
+      item.append(element("span", "", original));
+      if (count > 1) item.append(element("small", "", `Repeated ${numberLabel(count)} times`));
+      list.append(item);
+    });
+    details.append(list);
+    summary.append(details);
+    return summary;
+  }
+
   function renderAlerts(payload) {
     const target = el("preview-alerts");
     target.replaceChildren();
     const warnings = Array.isArray(payload?.warnings) ? payload.warnings : [];
-    warnings.forEach((warning) => {
-      let text = String(warning);
-      if (text.includes("price/currency are omitted")) {
-        text = "Costs and currency are not available from this source, so they will not be included.";
-      } else if (costReasonTranslation(text)) {
-        text = costReasonTranslation(text);
-      } else if (text.includes("unknown id, date, or odometer")) {
-        text = "An existing Spritmonitor entry has no recognisable ID, date or odometer reading. Writing stays blocked until the history is checked.";
-      } else if (text.includes("odometers do not increase with entry dates")) {
-        text = "The odometer readings in Spritmonitor do not follow the dates in order. Writing stays blocked until the history is checked.";
-      }
-      target.append(element("div", "notice", text));
-    });
-
-    if (payload?.boundary?.reason) {
-      const message = translatedReason(payload.boundary.reason);
-      target.append(element("div", "notice", message));
-    }
+    const summary = renderWarningSummary(warnings, payload?.boundary?.reason);
+    target.hidden = !summary;
+    if (summary) target.append(summary);
   }
 
   function renderSummary(items) {
@@ -777,9 +829,14 @@
     return panel;
   }
 
-  function setDialogRisk(candidate, message = "") {
+  function setDialogRisk(candidate, message = "", { manualReview = state.manualReviewMode } = {}) {
     const details = [];
     if (message) details.push(message);
+    if (manualReview && !hasCompleteCost(candidate)) {
+      details.push("Enter a verified total in the vehicle's Spritmonitor currency. A missing or unknown source cost is not €0.");
+    } else if (candidate?.measurement_source === "vehicle") {
+      details.push(measurementSourceWarning(false));
+    }
     if (locationValue(candidate) !== "Not set · not sent") {
       details.push("Location may be public if server sharing is enabled.");
     }
@@ -855,14 +912,17 @@
   }
 
   function renderCost(candidate, manualReview = false) {
+    const sourceCost = costPresentation(candidate);
     const cost = manualReview
         ? {
           kind: "incomplete",
           label: "Suggested price · check it",
           value: priceText(candidate) ? formatPrice(candidate) : "No proposed total",
-          note: "Suggestion only. Enter the total price yourself.",
+          note: hasCompleteCost(candidate)
+            ? "Suggestion only. Enter the total price yourself."
+            : `${sourceCost.note} Enter a verified total yourself; blank or zero is not a confirmed €0.`,
         }
-      : costPresentation(candidate);
+      : sourceCost;
     const panel = element("div", `candidate-cost candidate-cost--${cost.kind}`);
     panel.append(element("span", "candidate-cost__label", cost.label));
     panel.append(element("strong", "candidate-cost__value", cost.value));
@@ -1021,6 +1081,9 @@
     appendMetric(metrics, "Distance", candidate.trip_km === null || candidate.trip_km === undefined ? "—" : `${numberLabel(candidate.trip_km, 1)} km`);
     appendMetric(metrics, manualCandidate ? "Suggested energy" : "Energy used", hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : manualCandidate ? "No suggestion" : "—");
     body.append(metrics);
+    if (!manualCandidate && candidate.measurement_source === "vehicle") {
+      body.append(element("p", "candidate-source-note", measurementSourceWarning(false)));
+    }
     body.append(renderCost(candidate, manualCandidate));
 
     if (locationValue(candidate) !== "Not set · not sent") {
@@ -1111,21 +1174,45 @@
     return card;
   }
 
+  function updatePreviewPagination() {
+    const target = el("candidate-pagination");
+    target.replaceChildren();
+    const ordered = state.previewOrderedItems;
+    const total = state.previewOrderedItems.length;
+    const shown = state.previewVisibleCount;
+    if (!total) return;
+
+    target.append(element("span", "pagination-status", `Showing ${numberLabel(shown)} of ${numberLabel(total)} sessions`));
+    if (shown < total) {
+      const button = element("button", "button button--quiet pagination-button", `Show ${numberLabel(Math.min(PAGE_SIZE, total - shown))} more sessions`);
+      button.type = "button";
+      button.setAttribute("aria-controls", "candidate-list");
+      button.addEventListener("click", () => {
+        if (state.previewOrderedItems !== ordered) return;
+        const nextCount = Math.min(state.previewVisibleCount + PAGE_SIZE, state.previewOrderedItems.length);
+        state.previewOrderedItems.slice(state.previewVisibleCount, nextCount)
+          .forEach((candidate) => el("candidate-list").append(renderCandidate(candidate)));
+        state.previewVisibleCount = nextCount;
+        updatePreviewPagination();
+      });
+      target.append(button);
+    }
+  }
+
   function renderPreview(payload) {
     state.preview = payload;
-    if (confirmDialog.open && state.manualReviewMode && !state.writing) {
-      confirmDialog.close();
-      setAppMessage("The preview changed. Check the current split details and enter your totals again.", "info");
-    }
     const items = Array.isArray(payload?.items) ? payload.items : [];
     const ordered = items.slice().sort((a, b) => {
       const rank = (item) => item.manual_review_eligible === true || item.status === "review_required" ? 1 : item.status === "eligible_for_explicit_write" ? 0 : 2;
       return rank(a) - rank(b);
     });
+    state.previewOrderedItems = ordered;
+    state.previewVisibleCount = Math.min(PAGE_SIZE, ordered.length);
     renderAlerts(payload);
     renderSummary(items);
     const list = el("candidate-list");
     list.replaceChildren();
+    el("candidate-pagination").replaceChildren();
     if (!ordered.length) {
       const empty = element("div", "empty-state");
       empty.append(element("span", "empty-state__mark", "✓"));
@@ -1133,9 +1220,10 @@
       empty.append(element("span", "", "There are no entries to review right now."));
       list.append(empty);
     } else {
-      ordered.forEach((candidate) => list.append(renderCandidate(candidate)));
+      ordered.slice(0, PAGE_SIZE).forEach((candidate) => list.append(renderCandidate(candidate)));
+      updatePreviewPagination();
     }
-    el("preview-status").textContent = `Updated at ${new Intl.DateTimeFormat(currentLocale(), { hour: "2-digit", minute: "2-digit" }).format(new Date())}`;
+    el("preview-status").textContent = `Updated at ${new Intl.DateTimeFormat(currentLocale(), { hour: "2-digit", minute: "2-digit" }).format(new Date())} · ${numberLabel(items.length)} ${items.length === 1 ? "session" : "sessions"}`;
     updateWriteGates();
   }
 
@@ -1250,15 +1338,50 @@
     return card;
   }
 
+  function setReconciliationButton(label) {
+    const button = el("refresh-reconciliation");
+    const text = button.querySelector("span");
+    if (text) text.textContent = label;
+    else button.textContent = label;
+    const action = label.replace(/ comparison(?:…)?$/i, "");
+    button.setAttribute("aria-label", `${action} Spritmonitor comparison`);
+  }
+
+  function updateReconciliationPagination(list, total, shown) {
+    const pagination = element("div", "list-pagination");
+    pagination.setAttribute("role", "status");
+    pagination.setAttribute("aria-live", "polite");
+    let visibleCount = shown;
+    const refresh = () => {
+      pagination.replaceChildren(element("span", "pagination-status", `Showing ${numberLabel(visibleCount)} of ${numberLabel(total)} records`));
+      if (visibleCount >= total) return;
+      const button = element("button", "button button--quiet pagination-button", `Show ${numberLabel(Math.min(PAGE_SIZE, total - visibleCount))} more records`);
+      button.type = "button";
+      button.setAttribute("aria-controls", "reconciliation-content");
+      button.addEventListener("click", () => {
+        if (state.reconciliationList !== list) return;
+        const start = visibleCount;
+        visibleCount = Math.min(start + PAGE_SIZE, total);
+        state.reconciliation.items.slice(start, visibleCount)
+          .forEach((item, index) => list.append(renderReconciliationItem(item, start + index)));
+        state.reconciliationVisibleCount = visibleCount;
+        refresh();
+      });
+      pagination.append(button);
+    };
+    refresh();
+    return pagination;
+  }
+
   function renderReconciliation(payload) {
     const content = el("reconciliation-content");
     const items = payload.items;
     content.replaceChildren();
-    (Array.isArray(payload.warnings) ? payload.warnings : [])
-      .filter((warning) => typeof warning === "string" && warning.trim())
-      .forEach((warning) => content.append(element("div", "notice", warning)));
+    const warningSummary = renderWarningSummary(Array.isArray(payload.warnings) ? payload.warnings : []);
+    if (warningSummary) content.append(warningSummary);
 
     if (!items.length) {
+      state.reconciliationList = null;
       const empty = element("div", "empty-state reconciliation-empty");
       empty.append(element("span", "empty-state__mark", "↔"));
       empty.append(element("strong", "", "No records returned"));
@@ -1266,11 +1389,15 @@
       content.append(empty);
     } else {
       const list = element("div", "reconciliation-list");
-      items.forEach((item, index) => list.append(renderReconciliationItem(item, index)));
+      state.reconciliationList = list;
+      state.reconciliationVisibleCount = Math.min(PAGE_SIZE, items.length);
+      items.slice(0, PAGE_SIZE).forEach((item, index) => list.append(renderReconciliationItem(item, index)));
       content.append(list);
+      content.append(updateReconciliationPagination(list, items.length, state.reconciliationVisibleCount));
     }
     content.setAttribute("aria-busy", "false");
     el("reconciliation-status").textContent = `Updated at ${new Intl.DateTimeFormat(currentLocale(), { hour: "2-digit", minute: "2-digit" }).format(new Date())} · ${numberLabel(items.length)} ${items.length === 1 ? "record" : "records"} returned`;
+    setReconciliationButton("Refresh comparison");
   }
 
   async function loadReconciliation() {
@@ -1281,6 +1408,7 @@
     const status = el("reconciliation-status");
     button.disabled = true;
     button.classList.add("is-loading");
+    setReconciliationButton(state.reconciliation ? "Refreshing comparison…" : "Loading comparison…");
     content.setAttribute("aria-busy", "true");
     status.textContent = state.reconciliation ? "Refreshing comparison…" : "Loading comparison…";
     if (!state.reconciliation) {
@@ -1305,24 +1433,35 @@
       } else {
         status.textContent = "Could not load comparison";
         content.replaceChildren(element("div", "notice notice--error", message));
+        setReconciliationButton("Try again");
       }
     } finally {
       state.reconciliationLoading = false;
       button.disabled = false;
       button.classList.remove("is-loading");
+      if (state.reconciliation) setReconciliationButton("Refresh comparison");
     }
   }
 
   async function loadPreview({ showLoading = false } = {}) {
     const status = el("preview-status");
     const list = el("candidate-list");
+    const hasPreviousPreview = Boolean(state.preview);
+    if (confirmDialog.open && !state.writing) {
+      confirmDialog.close();
+      setAppMessage("The preview is being refreshed. Check the latest details before continuing.", "info");
+    }
     if (!state.uiConfigResolved) {
       status.textContent = "Checking access settings…";
       if (showLoading) setAppMessage("Access settings are still being checked. Try again in a moment.", "info");
       return;
     }
+    state.preview = null;
+    state.previewOrderedItems = [];
+    state.previewVisibleCount = 0;
+    el("candidate-pagination").replaceChildren();
+    status.textContent = hasPreviousPreview ? "Refreshing preview…" : "Loading preview…";
     if (showLoading) {
-      status.textContent = "Loading preview…";
       el("refresh-preview").classList.add("is-loading");
       el("refresh-preview").disabled = true;
     }
@@ -1332,6 +1471,7 @@
     } catch (error) {
       status.textContent = "Could not load preview";
       list.replaceChildren();
+      el("candidate-pagination").replaceChildren();
       const warning = element("div", "notice notice--error", humanApiError(error, "Loading the preview"));
       list.append(warning);
       if (showLoading) setAppMessage(humanApiError(error, "Loading the preview"), "error");
@@ -1636,6 +1776,14 @@
       tokenInput.focus();
       return;
     }
+    const current = (Array.isArray(state.preview?.items) ? state.preview.items : []).find((item) =>
+      item?.candidate_id === candidate.candidate_id && item?.write_fingerprint === candidate.write_fingerprint,
+    );
+    if (!current) {
+      setAppMessage("This entry is out of date. Refresh the preview and review the current details before writing.", "error");
+      return;
+    }
+    candidate = current;
     if (!hasCompleteCost(candidate)) {
       setAppMessage("Writing is blocked because the full amount and verified currency are not available.", "error");
       return;
@@ -1810,11 +1958,11 @@
     tokenInput.value = "";
   });
 
+  setReconciliationButton("Load comparison");
   updateTokenUi();
   const uiConfigReady = loadUiConfig();
   uiConfigReady.then(() => Promise.all([
     loadPreview(),
-    loadReconciliation(),
     loadTyres(),
     loadTrailerDays(),
   ]));

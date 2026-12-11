@@ -3,15 +3,17 @@ from dataclasses import replace
 import json
 import sqlite3
 import secrets
+from decimal import Decimal
 
 import pytest
 from fastapi import FastAPI
+from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
 
 from sync_service import (Settings, StateStore, SpritmonitorApi, SpritmonitorWriteOutcome,
                           SpritmonitorWriteReadback, SyncError, Synchronizer, TeslaMateApi,
                           StrictAllowedHostMiddleware, UnsafeWrite, build_preview, build_reconciliation,
-                          make_groups, _canonical_spritmonitor_id, _readback_matches,
+                          make_groups, _canonical_spritmonitor_id, _diagnostic_from_journal, _readback_matches,
                           _write_response_diagnostic, _write_values)
 
 
@@ -752,7 +754,7 @@ class FakeSpritmonitorWithResponse(FakeSpritmonitor):
 
 def authentic_readback_fueling(values, entry_id="123", *, include_charge_info=False):
     """Representative observed /fuelings.json record; charge_info was absent live."""
-    number = lambda value: float(value) if value is not None else None
+    number = lambda value: str(value) if value is not None else None
     entry = {
         "id": entry_id,
         "tankid": values["tank_id"],
@@ -815,6 +817,7 @@ class FakeSpritmonitorReadback(FakeSpritmonitor):
         if isinstance(self.response, dict) and set(self.response) == {"id"}:
             diagnostic = _write_response_diagnostic("response_missing_errors", 200, self.response)
             if _canonical_spritmonitor_id(self.response.get("id")) is None:
+                diagnostic["readback_stage"] = "noncanonical_id"
                 raise SpritmonitorWriteOutcome("unknown", diagnostic)
             return SpritmonitorWriteReadback(
                 self.response["id"],
@@ -979,17 +982,62 @@ def test_readback_comparator_verifies_complete_payload_including_optional_and_pr
         assert _readback_matches(changed, values) is False, key
 
 
-@pytest.mark.parametrize("failure", [
-    {"readback_id": "8"},
-    {"include_readback": False},
-    {"readback_id": "invalid-id"},
-    {"mutate": lambda entry: entry.update(id=8)},
-    {"mutate": lambda entry: entry.pop("id")},
-    {"post_read_error": TimeoutError("https://private.invalid/?token=secret")},
-    {"post_read_error": RuntimeError("private network detail")},
+def test_readback_numeric_strings_use_strict_exact_decimal_normalization():
+    values = {
+        "tank_id": 3, "date": "01.05.2026", "odometer": 50000, "trip": 100,
+        "quantity": "8.25", "type": "notfull", "fuelsortid": 19,
+        "quantityunitid": 5, "price": "10.00", "currencyid": 0,
+    }
+    record = authentic_readback_fueling(values)
+    assert _readback_matches(record, values)
+
+    trailing_zero = dict(record, quantity="8.250000")
+    assert _readback_matches(trailing_zero, values)
+    assert _readback_matches(dict(record, quantity=Decimal("8.25")), values)
+    assert not _readback_matches(dict(record, quantity=0.1), values)
+    assert _readback_matches(dict(record, odometer="50000.000"), values)
+
+    for malformed in ("5e4", " 50000", "50000 ", "NaN", "Infinity", "50,000", "-50000"):
+        assert not _readback_matches(dict(record, odometer=malformed), values), malformed
+    assert not _readback_matches(dict(record, quantity="8.2500001"), values)
+    assert not _readback_matches(dict(record, fuelsortid="19"), values)
+    assert not _readback_matches(dict(record, quantity=True), values)
+
+
+def test_readback_diagnostic_stage_and_field_are_strictly_allowlisted():
+    safe_base = {
+        "code": "readback_unconfirmed", "http_status": 200, "response_type": "object",
+        "response_keys": ["id"], "response_value_types": {"id": "string"},
+    }
+    permitted = _diagnostic_from_journal(json.dumps({
+        **safe_base, "readback_stage": "core_field_mismatch", "mismatch_field": "quantity",
+    }))
+    assert permitted["readback_stage"] == "core_field_mismatch"
+    assert permitted["mismatch_field"] == "quantity"
+
+    malicious = _diagnostic_from_journal(json.dumps({
+        **safe_base,
+        "readback_stage": "postfetch_failed https://private.invalid/?token=secret",
+        "mismatch_field": "note=private address and full note",
+    }))
+    assert "readback_stage" not in malicious
+    assert "mismatch_field" not in malicious
+    assert "private.invalid" not in json.dumps(malicious)
+    assert "private address" not in json.dumps(malicious)
+
+
+@pytest.mark.parametrize(("response", "failure", "expected_stage"), [
+    ({"id": "8"}, {}, "preexisting_id"),
+    ({"id": "123"}, {"include_readback": False}, "id_missing_from_readback"),
+    ({"id": "123"}, {"readback_id": "invalid-id"}, "postfetch_failed"),
+    ({"id": "123"}, {"mutate": lambda entry: entry.update(id=8)}, "postfetch_failed"),
+    ({"id": "123"}, {"mutate": lambda entry: entry.pop("id")}, "postfetch_failed"),
+    ({"id": "123"}, {"post_read_error": TimeoutError("https://private.invalid/?token=secret")}, "postfetch_failed"),
+    ({"id": "123"}, {"post_read_error": RuntimeError("private network detail")}, "postfetch_failed"),
 ])
-def test_id_only_write_without_new_unambiguous_readback_is_locked_unknown(tmp_path, failure):
-    sm = FakeSpritmonitorReadback({"id": "123"}, fuelings=[
+def test_id_only_write_readback_failures_have_safe_stage_and_remain_locked(tmp_path, response, failure,
+                                                                            expected_stage):
+    sm = FakeSpritmonitorReadback(response, fuelings=[
         {"id": 8, "date": "30.04.2026", "odometer": 49900},
     ], **failure)
     sync, store = make_write_sync(tmp_path, sm)
@@ -1001,6 +1049,7 @@ def test_id_only_write_without_new_unambiguous_readback_is_locked_unknown(tmp_pa
     journal = store.write_status(item["candidate_id"])
     assert journal["status"] == "unknown"
     assert journal["diagnostic"]["code"] == "readback_unconfirmed"
+    assert journal["diagnostic"]["readback_stage"] == expected_stage
     assert "private.invalid" not in json.dumps(journal)
     assert "private network detail" not in json.dumps(journal)
     assert len(sm.writes) == 1
@@ -1040,14 +1089,15 @@ def test_ambiguous_prewrite_snapshot_aborts_without_a_mutation(tmp_path, fueling
     assert store.write_status(item["candidate_id"]) is None
 
 
-@pytest.mark.parametrize("mutation", [
-    lambda entry: entry.__setitem__("cost", "9.99"),
-    lambda entry: entry.__setitem__("quantity", "9.99"),
-    lambda entry: entry.__setitem__("note", "different private note"),
-    lambda entry: entry.__setitem__("attributes", "summer tires"),
-    lambda entry: entry.pop("cost"),
+@pytest.mark.parametrize(("mutation", "expected_stage", "expected_field"), [
+    (lambda entry: entry.__setitem__("cost", "9.99"), "core_field_mismatch", "cost"),
+    (lambda entry: entry.__setitem__("quantity", "9.99"), "core_field_mismatch", "quantity"),
+    (lambda entry: entry.__setitem__("note", "different private note"), "optional_field_mismatch", "note"),
+    (lambda entry: entry.__setitem__("attributes", "summer tires"), "optional_field_mismatch", "attributes"),
+    (lambda entry: entry.pop("cost"), "core_field_missing", "cost"),
 ])
-def test_id_only_readback_requires_every_required_and_transmitted_field_to_match(tmp_path, mutation):
+def test_id_only_readback_mismatch_has_safe_stage_and_field_then_locks(tmp_path, mutation,
+                                                                      expected_stage, expected_field):
     sm = FakeSpritmonitorReadback({"id": "123"}, mutate=mutation, fuelings=[
         {"id": 8, "date": "30.04.2026", "odometer": 49900},
     ])
@@ -1058,7 +1108,10 @@ def test_id_only_readback_requires_every_required_and_transmitted_field_to_match
         sync.write(item["candidate_id"], item["write_fingerprint"], True)
 
     assert store.write_status(item["candidate_id"])["status"] == "unknown"
-    assert store.write_status(item["candidate_id"])["diagnostic"]["code"] == "readback_unconfirmed"
+    diagnostic = store.write_status(item["candidate_id"])["diagnostic"]
+    assert diagnostic["code"] == "readback_unconfirmed"
+    assert diagnostic["readback_stage"] == expected_stage
+    assert diagnostic["mismatch_field"] == expected_field
     assert len(sm.writes) == 1
 
 
@@ -1077,6 +1130,8 @@ def test_missing_errors_response_rejects_noncanonical_or_nonpositive_ids_without
     assert store.write_status(item["candidate_id"])["diagnostic"]["code"] == (
         "response_missing_errors" if _canonical_spritmonitor_id(response_id) is None else "readback_unconfirmed"
     )
+    if _canonical_spritmonitor_id(response_id) is None:
+        assert store.write_status(item["candidate_id"])["diagnostic"]["readback_stage"] == "noncanonical_id"
     assert sm.fueling_reads == 3  # no post-write GET for an invalid ID
     assert len(sm.writes) == 1
 
@@ -2381,8 +2436,16 @@ class FakeResponse:
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
 
-    def json(self):
+    def json(self, **kwargs):
+        if isinstance(self.payload, RawJson):
+            return json.loads(str(self.payload), **kwargs)
+        if kwargs:
+            return json.loads(json.dumps(self.payload), **kwargs)
         return self.payload
+
+
+class RawJson(str):
+    """JSON wire text fixture for lexical-number precision regression tests."""
 
 
 class RecordingSession:
@@ -2474,7 +2537,12 @@ def test_real_http_200_id_only_write_result_keeps_id_transient_for_readback():
     assert session.calls[0][1]["allow_redirects"] is False
 
 
-def test_synchronizer_with_real_spritmonitor_client_confirms_observed_id_only_write_and_locks(tmp_path):
+@pytest.mark.parametrize(("wire_quantity", "expected_status", "expected_stage"), [
+    ("0.10000000000000001", "unknown", "core_field_mismatch"),
+    ("0.1", "saved_unverified_details", None),
+])
+def test_synchronizer_real_client_preserves_wire_decimal_and_locks(tmp_path, wire_quantity,
+                                                                  expected_status, expected_stage):
     cfg = settings(tmp_path)
     initial_fuelings = [{"id": 8, "date": "30.04.2026", "odometer": 49900}]
     mutation_params = {}
@@ -2490,11 +2558,11 @@ def test_synchronizer_with_real_spritmonitor_client_confirms_observed_id_only_wr
         params = mutation_params
         return {
             "id": "123", "tankid": 3, "date": params["date"],
-            "odometer": float(params["odometer"]), "trip": float(params["trip"]),
-            "quantity": float(params["quantity"]), "type": params["type"],
+            "odometer": str(params["odometer"]), "trip": str(params["trip"]),
+            "quantity": str(params["quantity"]), "type": params["type"],
             "fuelsortid": int(params["fuelsortid"]),
             "quantityunitid": int(params["quantityunitid"]),
-            "cost": float(params["price"]), "currencyid": int(params["currencyid"]),
+            "cost": str(params["price"]), "currencyid": int(params["currencyid"]),
             "attributes": params.get("attributes"), "charging_duration": None,
             "charging_power": None, "location": None, "note": params.get("note"),
             "percent": None, "position": None, "streets": None,
@@ -2503,7 +2571,14 @@ def test_synchronizer_with_real_spritmonitor_client_confirms_observed_id_only_wr
     def respond(url, kwargs):
         if url.endswith("/fuelings.json"):
             current = initial_fuelings + ([recorded_fueling()] if mutation_params else [])
-            return current if kwargs["params"]["offset"] == 0 else []
+            if kwargs["params"]["offset"] != 0:
+                return []
+            if mutation_params:
+                raw = json.dumps(current)
+                needle = '"quantity": "0.1"'
+                assert needle in raw
+                return RawJson(raw.replace(needle, f'"quantity": {wire_quantity}', 1))
+            return current
         if url.endswith("/currencies.json"):
             return [{"id": 0, "name": "EUR"}]
         if url.endswith("/units.json"):
@@ -2520,17 +2595,31 @@ def test_synchronizer_with_real_spritmonitor_client_confirms_observed_id_only_wr
     store = StateStore(cfg.database_path)
     store.set_tire(date(2026, 1, 1), "wintertires")
     store.set_trailer_day(date(2026, 5, 1), False)
-    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)])
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 0.1)])
     sync = Synchronizer(cfg, store, tm, sm)
     candidate = sync.preview()["items"][0]
 
-    result = sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
+    if expected_status == "unknown":
+        with pytest.raises(SyncError, match="outcome is uncertain"):
+            sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
+        result = {
+            "status": "unknown",
+            "diagnostic": store.write_status(candidate["candidate_id"])["diagnostic"],
+        }
+    else:
+        result = sync.write(candidate["candidate_id"], candidate["write_fingerprint"], True)
 
-    assert result["status"] == "saved_unverified_details"
-    assert result["diagnostic"]["unverified_fields"] == ["pricetype"]
+    assert result["status"] == expected_status
+    if expected_status == "saved_unverified_details":
+        assert result["diagnostic"]["unverified_fields"] == ["pricetype"]
+        assert result["diagnostic"]["code"] == "saved_unverified_details"
+    else:
+        assert result["diagnostic"]["code"] == "readback_unconfirmed"
+        assert result["diagnostic"]["readback_stage"] == expected_stage
+        assert result["diagnostic"]["mismatch_field"] == "quantity"
     status = store.write_status(candidate["candidate_id"])
-    assert status["status"] == "saved_unverified_details"
-    assert status["diagnostic"]["code"] == "saved_unverified_details"
+    assert status["status"] == expected_status
+    assert status["diagnostic"]["code"] == result["diagnostic"]["code"]
     assert sm.values_reference is not None
     assert sm.values_after_call["tank_id"] == 3
     assert sm.values_reference["tank_id"] == 3
@@ -2546,6 +2635,10 @@ def test_synchronizer_with_real_spritmonitor_client_confirms_observed_id_only_wr
         "charging_power", "location", "note", "percent", "position", "streets",
     }
     assert "charge_info" not in readback
+    # FastAPI's normal response encoder can serialize exact Decimal readback values
+    # returned by the actual API client through both read-only surfaces.
+    assert isinstance(jsonable_encoder(sync.preview()), dict)
+    assert isinstance(jsonable_encoder(sync.reconciliation()), dict)
     safe = json.dumps({"response": result, "journal": status})
     assert "123" not in safe
     calls_before_retry = len(session.calls)
@@ -2567,6 +2660,7 @@ def test_http_200_id_only_write_with_invalid_candidate_id_is_unknown_not_readbac
 
     assert failure.value.journal_status == "unknown"
     assert failure.value.diagnostic["code"] == "response_missing_errors"
+    assert failure.value.diagnostic["readback_stage"] == "noncanonical_id"
     assert "remote-id" not in json.dumps(failure.value.diagnostic)
 
 
@@ -2613,6 +2707,50 @@ def test_http_200_id_with_extra_error_fields_is_locked_unknown_in_synchronizer(t
     assert "secret" not in json.dumps(journal)
     with pytest.raises(UnsafeWrite, match="already been attempted"):
         sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert len(sm.writes) == 1
+
+
+@pytest.mark.parametrize(("body", "diagnostic_code", "secret"), [
+    ({"errors": 0, "success": False, "message": "private rejection"},
+     "response_contradictory_success", "private rejection"),
+    ({"errors": 0, "error": "rejected: private address"},
+     "response_contradictory_error", "private address"),
+    ({"errors": 0, "errormessages": {"note": "private note"}},
+     "response_contradictory_error", "private note"),
+])
+def test_errors_zero_with_explicit_contradiction_is_unknown_sanitized_and_locked(
+        tmp_path, body, diagnostic_code, secret):
+    sm = FakeSpritmonitorWithResponse(body, fuelings=[
+        {"id": 8, "date": "30.04.2026", "odometer": 49900},
+    ])
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+
+    with pytest.raises(SyncError, match="outcome is uncertain"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    journal = store.write_status(item["candidate_id"])
+    assert journal["status"] == "unknown"
+    assert journal["diagnostic"]["code"] == diagnostic_code
+    assert secret not in json.dumps(journal)
+    assert len(sm.writes) == 1
+    with pytest.raises(UnsafeWrite, match="already been attempted"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert len(sm.writes) == 1
+
+
+def test_errors_zero_with_only_empty_error_indicators_remains_documented_success(tmp_path):
+    sm = FakeSpritmonitorWithResponse({
+        "errors": 0, "success": True, "error": None, "errormessages": {},
+    }, fuelings=[{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync, store = make_write_sync(tmp_path, sm)
+    item = sync.preview()["items"][0]
+
+    result = sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    assert result["status"] == "succeeded"
+    assert result["diagnostic"]["code"] == "confirmed_success"
+    assert store.write_status(item["candidate_id"])["status"] == "succeeded"
     assert len(sm.writes) == 1
 
 

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import re
 import sqlite3
@@ -127,10 +128,20 @@ _WRITE_RESPONSE_KEY_ALLOWLIST = frozenset({
 _WRITE_DIAGNOSTIC_CODES = frozenset({
     "confirmed_success", "documented_rejection", "response_missing_errors",
     "response_invalid_errors_type", "response_invalid_errors_value", "response_not_object",
+    "response_contradictory_success", "response_contradictory_error",
     "invalid_json", "http_error", "invalid_http_status", "transport_timeout", "transport_error",
     "readback_confirmed", "readback_unconfirmed", "saved_unverified_details", "legacy_unknown",
 })
 _WRITE_VALUE_TYPE_LABELS = frozenset({"null", "boolean", "integer", "number", "string", "object", "array", "other"})
+_READBACK_STAGE_ALLOWLIST = frozenset({
+    "preexisting_id", "noncanonical_id", "id_missing_from_readback", "postfetch_failed",
+    "core_field_missing", "core_field_mismatch", "optional_field_mismatch",
+})
+_READBACK_MISMATCH_FIELD_ALLOWLIST = frozenset({
+    "tankid", "date", "odometer", "trip", "quantity", "type", "fuelsortid",
+    "quantityunitid", "cost", "currencyid", "percent", "charge_info", "note",
+    "charging_duration", "charging_power", "attributes", "streets", "location", "position",
+})
 
 
 def _json_type_label(value: Any) -> str:
@@ -141,6 +152,8 @@ def _json_type_label(value: Any) -> str:
     if type(value) is int:
         return "integer"
     if type(value) is float:
+        return "number"
+    if isinstance(value, Decimal):
         return "number"
     if isinstance(value, str):
         return "string"
@@ -171,7 +184,7 @@ def _write_response_diagnostic(code: str, http_status: Any,
 
 
 def _classify_write_response(payload: Any, http_status: Any = None, *, invalid_json: bool = False
-                             ) -> tuple[str, dict[str, Any]]:
+                              ) -> tuple[str, dict[str, Any]]:
     # The official Spritmonitor Add_Fuel_Entry sample documents `errors` as an integer:
     # 0 means stored; a positive count means rejected, with errormessages describing fields.
     # Missing or non-integer errors are deliberately not interpreted as success.
@@ -191,8 +204,29 @@ def _classify_write_response(payload: Any, http_status: Any = None, *, invalid_j
     if errors < 0:
         return "unknown", _write_response_diagnostic("response_invalid_errors_value", http_status, payload)
     if errors == 0:
+        if payload.get("success") is False:
+            return "unknown", _write_response_diagnostic("response_contradictory_success", http_status, payload)
+        if any(not _empty_error_indicator(payload[key]) for key in ("error", "errormessages") if key in payload):
+            return "unknown", _write_response_diagnostic("response_contradictory_error", http_status, payload)
         return "succeeded", _write_response_diagnostic("confirmed_success", http_status, payload)
     return "rejected", _write_response_diagnostic("documented_rejection", http_status, payload)
+
+
+def _empty_error_indicator(value: Any) -> bool:
+    """Recognize only unambiguous empty error indicators; never stringify upstream data."""
+    if value is None or value == "":
+        return True
+    if type(value) is bool:
+        return not value
+    if type(value) is int:
+        return value == 0
+    if type(value) is float:
+        return value == 0 and math.isfinite(value)
+    if isinstance(value, Decimal):
+        return value.is_finite() and value == 0
+    if isinstance(value, (dict, list)):
+        return not value
+    return False
 
 
 def _diagnostic_from_journal(detail: Any) -> dict[str, Any]:
@@ -228,6 +262,12 @@ def _diagnostic_from_journal(detail: Any) -> dict[str, Any]:
     }) if isinstance(raw_unverified, list) else []
     if unverified:
         result["unverified_fields"] = unverified
+    readback_stage = stored.get("readback_stage")
+    if isinstance(readback_stage, str) and readback_stage in _READBACK_STAGE_ALLOWLIST:
+        result["readback_stage"] = readback_stage
+    mismatch_field = stored.get("mismatch_field")
+    if isinstance(mismatch_field, str) and mismatch_field in _READBACK_MISMATCH_FIELD_ALLOWLIST:
+        result["mismatch_field"] = mismatch_field
     return result
 
 
@@ -519,7 +559,8 @@ class SpritmonitorApi:
             response = self.session.get(url, params={"limit": limit, "offset": offset},
                                         headers=self.headers, timeout=(5, 30), allow_redirects=False)
             _raise_for_status_without_redirects(response)
-            payload = response.json()
+            # Preserve JSON numeric token precision for exact post-write readback checks.
+            payload = response.json(parse_float=Decimal)
             if not isinstance(payload, list):
                 raise SyncError("Spritmonitor fuelings response was not an array")
             if len(payload) > limit or any(not isinstance(item, dict) for item in payload):
@@ -551,7 +592,7 @@ class SpritmonitorApi:
                 first_response = self.session.get(url, params={"limit": limit, "offset": 0},
                                                   headers=self.headers, timeout=(5, 30), allow_redirects=False)
                 _raise_for_status_without_redirects(first_response)
-                first_payload = first_response.json()
+                first_payload = first_response.json(parse_float=Decimal)
                 if (not isinstance(first_payload, list) or len(first_payload) > limit
                         or any(not isinstance(item, dict) for item in first_payload)):
                     raise SyncError("Spritmonitor entries changed during pagination; retry preview")
@@ -659,8 +700,10 @@ class SpritmonitorApi:
             invalid_json = False
         outcome, diagnostic = _classify_write_response(payload, status, invalid_json=invalid_json)
         if (outcome == "unknown" and status == 200 and isinstance(payload, dict)
-                and set(payload) == {"id"}
-                and _canonical_spritmonitor_id(payload.get("id")) is not None):
+                and set(payload) == {"id"}):
+            if _canonical_spritmonitor_id(payload.get("id")) is None:
+                diagnostic["readback_stage"] = "noncanonical_id"
+                raise SpritmonitorWriteOutcome("unknown", diagnostic)
             # Keep the returned identifier only on this transient in-memory result. It is
             # never included in diagnostics, exceptions, the journal, or API responses.
             # This fallback is limited to the sole observed response shape; contradictory
@@ -835,12 +878,12 @@ _READBACK_UNVERIFIED_FIELD_ALLOWLIST = frozenset({
 
 
 def _readback_verification(fueling: dict[str, Any], values: dict[str, Any]
-                           ) -> tuple[bool, list[str]]:
+                           ) -> tuple[bool, list[str], str | None, str | None]:
     """Check core fields exactly and report optional/unmapped data as unverified."""
     mapped_fields = set(_READBACK_REQUIRED_FIELDS) | set(_READBACK_OPTIONAL_FIELDS)
     unknown_fields = set(values) - mapped_fields - _READBACK_UNMAPPED_WRITE_FIELDS
     if unknown_fields:
-        return False, []
+        return False, [], "postfetch_failed", None
 
     def matches(expected: Any, actual: Any, comparison: str) -> bool:
         if comparison == "integer":
@@ -849,19 +892,33 @@ def _readback_verification(fueling: dict[str, Any], values: dict[str, Any]
             expected_number = _reconciliation_number(expected)
             return expected_number is not None and Decimal(actual) == expected_number
         if comparison == "number":
-            if isinstance(actual, bool) or not isinstance(actual, (int, float)):
+            if isinstance(actual, bool):
+                return False
+            if isinstance(actual, str):
+                if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", actual) is None:
+                    return False
+                actual_number = Decimal(actual)
+            elif type(actual) is int:
+                actual_number = Decimal(actual)
+            elif isinstance(actual, Decimal):
+                actual_number = actual
+            else:
+                # A pre-decoded binary float may have lost the original JSON token
+                # precision. Production fueling reads decode JSON decimals as Decimal.
                 return False
             expected_number = _reconciliation_number(expected)
-            actual_number = _reconciliation_number(actual)
-            return expected_number is not None and actual_number is not None and expected_number == actual_number
+            return (expected_number is not None and actual_number.is_finite()
+                    and expected_number == actual_number)
         return type(actual) is type(expected) and actual == expected
 
     for request_key, (response_key, comparison) in _READBACK_REQUIRED_FIELDS.items():
-        if request_key not in values or response_key not in fueling or fueling[response_key] is None:
-            return False, []
+        if request_key not in values:
+            return False, [], "core_field_missing", response_key
+        if response_key not in fueling or fueling[response_key] is None:
+            return False, [], "core_field_missing", response_key
         expected, actual = values[request_key], fueling[response_key]
         if not matches(expected, actual, comparison):
-            return False, []
+            return False, [], "core_field_mismatch", response_key
     unverified_fields = sorted(_READBACK_UNMAPPED_WRITE_FIELDS.intersection(values))
     for request_key, (response_key, comparison) in _READBACK_OPTIONAL_FIELDS.items():
         if request_key not in values:
@@ -870,27 +927,32 @@ def _readback_verification(fueling: dict[str, Any], values: dict[str, Any]
             if response_key in _READBACK_UNVERIFIED_FIELD_ALLOWLIST:
                 unverified_fields.append(response_key)
                 continue
-            return False, []
+            return False, [], "optional_field_mismatch", response_key
         expected, actual = values[request_key], fueling[response_key]
         if not matches(expected, actual, comparison):
-            return False, []
-    return True, sorted(set(unverified_fields))
+            return False, [], "optional_field_mismatch", response_key
+    return True, sorted(set(unverified_fields)), None, None
 
 
 def _readback_matches(fueling: dict[str, Any], values: dict[str, Any]) -> bool:
     """Return true only when every transmitted field is fully verified."""
-    matches, unverified_fields = _readback_verification(fueling, values)
+    matches, unverified_fields, _stage, _field = _readback_verification(fueling, values)
     return matches and not unverified_fields
 
 
 def _readback_diagnostic(diagnostic: dict[str, Any], *, status: str,
-                         unverified_fields: list[str] | None = None) -> dict[str, Any]:
+                         unverified_fields: list[str] | None = None,
+                         stage: str | None = None, mismatch_field: str | None = None) -> dict[str, Any]:
     safe = _diagnostic_from_journal(json.dumps(diagnostic))
     safe["code"] = status if status in {"readback_confirmed", "readback_unconfirmed", "saved_unverified_details"} else "readback_unconfirmed"
     fields = sorted({field for field in (unverified_fields or [])
                      if isinstance(field, str) and field in _READBACK_UNVERIFIED_FIELD_ALLOWLIST})
     if fields:
         safe["unverified_fields"] = fields
+    if isinstance(stage, str) and stage in _READBACK_STAGE_ALLOWLIST:
+        safe["readback_stage"] = stage
+    if isinstance(mismatch_field, str) and mismatch_field in _READBACK_MISMATCH_FIELD_ALLOWLIST:
+        safe["mismatch_field"] = mismatch_field
     return safe
 
 
@@ -2518,18 +2580,30 @@ class Synchronizer:
             response_id = _canonical_spritmonitor_id(readback_id)
             confirmed_readback = False
             unverified_fields: list[str] = []
-            if response_id is not None and response_id not in prewrite_ids:
+            readback_stage: str | None = None
+            mismatch_field: str | None = None
+            if response_id is None:
+                readback_stage = "noncanonical_id"
+            elif response_id in prewrite_ids:
+                readback_stage = "preexisting_id"
+            else:
                 try:
                     # Exactly one post-write fueling snapshot request; never retry the mutation
                     # or the readback after any network, shape, or comparison failure.
                     readback_fuelings = sm.fuelings()
                     readback_ids = _stable_fueling_id_map(readback_fuelings)
                     readback_entry = readback_ids.get(response_id)
-                    if readback_entry is not None:
-                        confirmed_readback, unverified_fields = _readback_verification(readback_entry, values)
+                    if readback_entry is None:
+                        readback_stage = "id_missing_from_readback"
+                    else:
+                        confirmed_readback, unverified_fields, readback_stage, mismatch_field = (
+                            _readback_verification(readback_entry, values)
+                        )
                 except Exception:
                     confirmed_readback = False
                     unverified_fields = []
+                    readback_stage = "postfetch_failed"
+                    mismatch_field = None
             diagnostic_status = (
                 "readback_confirmed" if confirmed_readback and not unverified_fields else
                 "saved_unverified_details" if confirmed_readback else
@@ -2537,6 +2611,7 @@ class Synchronizer:
             )
             diagnostic = _readback_diagnostic(
                 readback_diagnostic, status=diagnostic_status, unverified_fields=unverified_fields,
+                stage=readback_stage, mismatch_field=mismatch_field,
             )
             if confirmed_readback:
                 outcome = "succeeded"

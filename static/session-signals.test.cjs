@@ -211,7 +211,15 @@ function candidate(id, signals, manual = false) {
   };
 }
 
-function loadMockedApp(items, { proxyManagedAuth = true, sensitiveGetsRequireToken = false, writeStatus = "succeeded" } = {}) {
+function loadMockedApp(items, {
+  proxyManagedAuth = true,
+  sensitiveGetsRequireToken = false,
+  writeStatus = "succeeded",
+  previewWarnings = [],
+  previewBoundary = null,
+  reconciliationItems = [],
+  reconciliationWarnings = [],
+} = {}) {
   const source = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
   const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
   const ids = [...new Set([
@@ -222,8 +230,8 @@ function loadMockedApp(items, { proxyManagedAuth = true, sensitiveGetsRequireTok
   const requests = [];
   const responses = {
     "/api/v1/ui-config": { proxy_managed_auth: proxyManagedAuth },
-    "/api/v1/preview": { items },
-    "/api/v1/reconciliation": { items: [], warnings: [] },
+    "/api/v1/preview": { items, warnings: previewWarnings, boundary: previewBoundary },
+    "/api/v1/reconciliation": { items: reconciliationItems, warnings: reconciliationWarnings },
     "/api/v1/tyres": { items: [] },
     "/api/v1/trailer-days": { items: [] },
     "/api/v1/write": { status: writeStatus },
@@ -264,6 +272,7 @@ function loadMockedApp(items, { proxyManagedAuth = true, sensitiveGetsRequireTok
     document,
     requests,
     setPreviewItems(nextItems) { responses["/api/v1/preview"] = { items: nextItems }; },
+    setPreviewPayload(payload) { responses["/api/v1/preview"] = payload; },
   };
 }
 
@@ -603,6 +612,11 @@ test("measurement source respects manual totals and uses the TeslaMate warning o
       const manualReview = prefix === "manual";
       assert.equal(card.querySelector(".measurement-source__value")?.textContent, manualReview ? "Not set · not sent" : expected);
       assertWarning(card.querySelector(".measurement-source"), manualReview);
+      if (!manualReview && id === "configured") {
+        assert.match(card.querySelector(".candidate-source-note")?.textContent || "", /TeslaMate energy may include charging losses/i);
+      } else {
+        assert.equal(card.querySelector(".candidate-source-note"), null, "no visible source warning when no Vehicle source is sent");
+      }
     }
   }
 
@@ -616,6 +630,12 @@ test("measurement source respects manual totals and uses the TeslaMate warning o
     const summary = document.getElementById("dialog-summary");
     assert.equal(measurementRow(summary)?.querySelector("strong")?.textContent, expected);
     assertWarning(summary);
+    if (id === "configured") {
+      assert.match(document.getElementById("dialog-risk").textContent, /TeslaMate energy may include charging losses/i);
+      assert.match(document.getElementById("dialog-risk").textContent, /Vehicle source excludes them/i);
+    } else {
+      assert.doesNotMatch(document.getElementById("dialog-risk").textContent, /Vehicle source excludes them/i);
+    }
     document.getElementById("confirm-dialog").close();
   }
 
@@ -1032,6 +1052,10 @@ test("direct sensitive GETs retry with token while proxy mode never sends a brow
   const direct = loadMockedApp([item], { proxyManagedAuth: false, sensitiveGetsRequireToken: true });
   await tick();
   await tick();
+  assert.equal(direct.requests.some((request) => request.url === "/api/v1/reconciliation"), false, "comparison is not fetched until requested");
+  direct.document.getElementById("refresh-reconciliation").click();
+  await tick();
+  await tick();
 
   protectedPaths.forEach((path) => {
     const initial = direct.requests.find((request) => request.url === path);
@@ -1066,6 +1090,8 @@ test("direct sensitive GETs retry with token while proxy mode never sends a brow
   const proxy = loadMockedApp([item], { proxyManagedAuth: true });
   await tick();
   await tick();
+  assert.equal(proxy.requests.some((request) => request.url === "/api/v1/reconciliation"), false, "proxy mode also waits for an explicit comparison request");
+  proxy.document.getElementById("refresh-reconciliation").click();
   const proxyTokenInput = proxy.document.getElementById("api-token");
   proxyTokenInput.value = "must-not-leak-through-browser";
   proxyTokenInput.dispatchEvent({ type: "input" });
@@ -1189,4 +1215,183 @@ test("compact review details keep every confirmation action reachable on short s
   assert.match(app, /candidate-details/);
   assert.match(app, /Peak power \(observed\)/);
   assert.match(app, /Observed peak charging power/);
+});
+
+test("empty preview warnings leave no empty alert region", async () => {
+  const mock = loadMockedApp([candidate("no-warnings")]);
+  await tick();
+  await tick();
+  const alerts = mock.document.getElementById("preview-alerts");
+  assert.equal(alerts.hidden, true);
+  assert.equal(alerts.children.length, 0);
+  assert.equal(alerts.querySelector(".preview-warning-summary"), null);
+  assert.ok(mock.requests.every(({ method }) => method === "GET"), "empty warning rendering sends no writes");
+});
+
+test("mixed preview warnings use one concise summary and preserve original technical text", async () => {
+  const costsUnavailable = "Some price/currency are omitted by this source.";
+  const historyWarning = "An existing Spritmonitor record has an unknown id, date, or odometer.";
+  const futureWarning = "Future check: <img src=x onerror=alert(1)>";
+  const boundaryReason = "Latest existing entry is a boundary: same-date/same-odometer charges require manual review.";
+  const mock = loadMockedApp([candidate("warning-mix")], {
+    previewWarnings: [costsUnavailable, costsUnavailable, historyWarning, futureWarning, "Another future warning."],
+    previewBoundary: { reason: boundaryReason },
+  });
+  await tick();
+  await tick();
+
+  const alerts = mock.document.getElementById("preview-alerts");
+  const summary = alerts.querySelector(".preview-warning-summary");
+  assert.ok(summary);
+  assert.equal(alerts.querySelectorAll(".notice").length, 0, "warnings are no longer rendered as separate tall boxes");
+  assert.equal(summary.querySelector(".preview-warning-summary__title")?.textContent, "6 warnings");
+  assert.equal(summary.getAttribute("aria-label"), "Preview warnings");
+  const actions = summary.querySelectorAll(".preview-warning-summary__actions li").map((item) => item.textContent);
+  assert.ok(actions.some((action) => /Costs and currency are unavailable/.test(action)));
+  assert.ok(actions.some((action) => /Writing is blocked until the Spritmonitor history is checked/.test(action)));
+  assert.ok(actions.some((action) => /Review same-date or same-odometer/.test(action)));
+  assert.equal(actions.filter((action) => /Review this note/.test(action)).length, 1, "unknown actions are combined without claiming they are safe");
+
+  const details = summary.querySelector("details");
+  assert.equal(details.open, false, "technical details start collapsed");
+  assert.match(details.querySelector("summary")?.textContent || "", /Technical background · 6 messages/);
+  const technicalText = details.textContent;
+  [costsUnavailable, historyWarning, futureWarning, "Another future warning.", boundaryReason]
+    .forEach((original) => assert.ok(technicalText.includes(original), `source wording remains available: ${original}`));
+  assert.match(technicalText, /Repeated 2 times/);
+  assert.equal(details.querySelector("img"), null, "dynamic warning text is inserted as text, not HTML");
+  assert.ok(mock.requests.every(({ method }) => method === "GET"), "warning rendering sends no writes");
+});
+
+test("warning content updates dynamically and keeps disclosure keyboard-accessible", async () => {
+  const mock = loadMockedApp([candidate("dynamic-warning")], {
+    previewWarnings: ["Initial note."],
+  });
+  await tick();
+  await tick();
+
+  const replacement = "Server-provided note <script>alert('x')</script>";
+  mock.setPreviewPayload({ items: [], warnings: [replacement], boundary: { reason: "Updated boundary <svg/onload=alert(1)>" } });
+  mock.document.getElementById("refresh-preview").click();
+  await tick();
+  await tick();
+
+  const summary = mock.document.querySelector(".preview-warning-summary");
+  assert.equal(summary.querySelector(".preview-warning-summary__title")?.textContent, "2 warnings");
+  const details = summary.querySelector("details");
+  const disclosure = details.querySelector("summary");
+  assert.equal(details.tagName, "DETAILS");
+  assert.equal(disclosure.tagName, "SUMMARY");
+  assert.match(details.textContent, /Server-provided note <script>alert\('x'\)<\/script>/);
+  assert.match(details.textContent, /Updated boundary <svg\/onload=alert\(1\)>/);
+  assert.equal(summary.querySelector("script"), null);
+  assert.equal(summary.querySelector("svg"), null);
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  assert.match(html, /id="preview-alerts"[^>]*aria-live="polite"/);
+  assert.ok(mock.requests.every(({ url, method }) => url.startsWith("/api/v1/") && method === "GET"));
+});
+
+test("an unknown source cost stays explicit through manual review and the final confirmation", async () => {
+  const unknown = candidate("manual-unknown-cost", {
+    cost_status: "missing",
+    price: null,
+    price_exact: null,
+    price_currency: null,
+    price_currency_verified: false,
+    cost_note: "The source did not provide a total or currency.",
+  }, true);
+  const mock = loadMockedApp([unknown]);
+  await tick();
+  await tick();
+
+  const card = mock.document.querySelector(".candidate-card");
+  assert.match(card.querySelector(".candidate-cost")?.textContent || "", /No proposed total/);
+  assert.match(card.querySelector(".candidate-cost")?.textContent || "", /source did not provide/i);
+  const button = card.querySelector(".candidate-write");
+  const review = button.closest(".candidate-actions").querySelector(".candidate-confirm input");
+  review.checked = true;
+  review.dispatchEvent({ type: "change" });
+  button.click();
+  assert.match(mock.document.getElementById("dialog-risk").textContent, /unknown source cost is not €0/i);
+
+  mock.document.getElementById("manual-quantity").value = "9.25";
+  mock.document.getElementById("manual-price").value = "0";
+  mock.document.getElementById("manual-quantity").dispatchEvent({ type: "input" });
+  mock.document.getElementById("manual-price").dispatchEvent({ type: "input" });
+  mock.document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  assert.equal(dialogField(mock.document, "Total cost")?.querySelector("strong")?.textContent, "0");
+  assert.match(mock.document.getElementById("dialog-risk").textContent, /unknown source cost is not €0/i);
+  assert.equal(mock.document.getElementById("dialog-confirm-check").checked, false);
+  assert.ok(mock.requests.every(({ method }) => method === "GET"), "manual total review does not write until explicitly confirmed");
+});
+
+test("large previews and comparisons render in accessible batches without losing totals or ordering", async () => {
+  const count = 500;
+  const preview = Array.from({ length: count }, (_, index) => candidate(`batch-${String(index + 1).padStart(3, "0")}`));
+  const comparison = Array.from({ length: count }, (_, index) => ({
+    status: "unmatched",
+    spritmonitor: { id: index + 1, date: `2026-12-${String((index % 28) + 1).padStart(2, "0")}`, odometer: index, quantity: 10, cost: 5, currencyid: 1, attributes: [] },
+    teslamate: null,
+    differences: [],
+    reasons: [],
+  }));
+  const mock = loadMockedApp(preview, { reconciliationItems: comparison });
+  await tick();
+  await tick();
+
+  const document = mock.document;
+  assert.equal(document.querySelectorAll(".candidate-card").length, 25, "only the first page creates candidate cards");
+  assert.equal(document.querySelector(".summary-item--eligible .summary-item__num")?.textContent, "500", "summary counts every candidate");
+  assert.match(document.getElementById("candidate-pagination").textContent, /Showing 25 of 500 sessions/);
+  assert.equal(mock.requests.some(({ url }) => url === "/api/v1/reconciliation"), false, "comparison is not fetched on startup");
+
+  let more = document.querySelector("#candidate-pagination .pagination-button");
+  assert.ok(more);
+  more.click();
+  assert.equal(document.querySelectorAll(".candidate-card").length, 50);
+  while ((more = document.querySelector("#candidate-pagination .pagination-button"))) more.click();
+  assert.equal(document.querySelectorAll(".candidate-card").length, 500);
+  assert.match(document.getElementById("candidate-pagination").textContent, /Showing 500 of 500 sessions/);
+  const candidateIds = document.querySelectorAll(".candidate-write").map((button) => button.dataset.candidateId);
+  assert.deepEqual(candidateIds, preview.map((item) => item.candidate_id), "candidate ordering remains stable across batches");
+
+  const loadComparison = document.getElementById("refresh-reconciliation");
+  assert.match(loadComparison.getAttribute("aria-label"), /Load Spritmonitor comparison/);
+  loadComparison.click();
+  await tick();
+  await tick();
+  assert.equal(document.querySelectorAll(".reconciliation-record").length, 25, "comparison also renders only its first page");
+  assert.match(document.getElementById("reconciliation-status").textContent, /500 records returned/);
+  assert.match(document.querySelector(".list-pagination").textContent, /Showing 25 of 500 records/);
+  let comparisonMore = document.querySelector(".list-pagination .pagination-button");
+  assert.ok(comparisonMore);
+  comparisonMore.click();
+  while ((comparisonMore = document.querySelector(".list-pagination .pagination-button"))) comparisonMore.click();
+  assert.equal(document.querySelectorAll(".reconciliation-record").length, 500);
+  assert.match(document.querySelector(".list-pagination").textContent, /Showing 500 of 500 records/);
+  assert.equal(document.querySelectorAll(".reconciliation-record__index")[0].textContent, "EXISTING RECORD · 1");
+  assert.equal(document.querySelectorAll(".reconciliation-record__index").at(-1).textContent, "EXISTING RECORD · 500");
+  assert.ok(mock.requests.every(({ url, method }) => url.startsWith("/api/v1/") && method === "GET"), "all preview and comparison calls are mocked reads; no write occurs");
+});
+
+test("refreshing a preview closes confirmation and an old candidate cannot reopen it", async () => {
+  const mock = loadMockedApp([candidate("stale-normal")]);
+  await tick();
+  await tick();
+  const oldButton = mock.document.querySelector(".candidate-write");
+  const check = oldButton.closest(".candidate-actions").querySelector(".candidate-confirm input");
+  check.checked = true;
+  check.dispatchEvent({ type: "change" });
+  oldButton.click();
+  assert.equal(mock.document.getElementById("confirm-dialog").open, true);
+
+  mock.setPreviewItems([]);
+  mock.document.getElementById("refresh-preview").click();
+  assert.equal(mock.document.getElementById("confirm-dialog").open, false, "refresh invalidates any selected write confirmation immediately");
+  await tick();
+  await tick();
+  oldButton.click();
+  assert.equal(mock.document.getElementById("confirm-dialog").open, false, "detached stale candidate cannot open a confirmation");
+  assert.match(mock.document.getElementById("app-message").textContent, /out of date/i);
+  assert.ok(mock.requests.every(({ url, method }) => url.startsWith("/api/v1/") && method === "GET"), "refresh and stale-card checks send no write");
 });

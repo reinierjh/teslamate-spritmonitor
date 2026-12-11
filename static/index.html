@@ -80,11 +80,12 @@
               <span id="preview-status" role="status" aria-live="polite">Loading preview…</span>
               <span class="preview-meta__mode">READ ONLY</span>
             </div>
-            <div id="preview-alerts" class="preview-alerts" aria-live="polite"></div>
+            <div id="preview-alerts" class="preview-alerts" aria-live="polite" hidden></div>
             <div id="summary" class="summary-grid" aria-label="Summary" hidden></div>
-            <div id="candidate-list" class="candidate-list" aria-live="polite">
+            <div id="candidate-list" class="candidate-list" aria-live="off">
               <div class="loading-state"><span class="spinner" aria-hidden="true"></span><span>Loading sessions…</span></div>
             </div>
+            <div id="candidate-pagination" class="candidate-pagination" role="status" aria-live="polite" aria-atomic="true"></div>
           </section>
           <section class="panel reconciliation-panel" id="comparison" aria-labelledby="comparison-title">
             <div class="panel-heading">
@@ -92,19 +93,22 @@
                 <p class="eyebrow"><span class="eyebrow__line"></span> Existing records · read only</p>
                 <h2 id="comparison-title">Spritmonitor comparison</h2>
               </div>
-              <button class="button button--quiet" id="refresh-reconciliation" type="button" aria-label="Refresh Spritmonitor comparison">
+              <button class="button button--quiet" id="refresh-reconciliation" type="button" aria-label="Load Spritmonitor comparison">
                 <svg class="button__icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M16.3 8A6.5 6.5 0 0 0 4.7 6.3L3 8m0 0V4.5M3 8h3.5m-2.8 4A6.5 6.5 0 0 0 15.3 13L17 11m0 0v3.5M17 11h-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                <span>Refresh comparison</span>
+                <span>Load comparison</span>
               </button>
             </div>
             <div class="reconciliation-meta">
               <span class="reconciliation-meta__mark" aria-hidden="true">↔</span>
-              <span id="reconciliation-status" role="status" aria-live="polite">Loading comparison…</span>
+              <span id="reconciliation-status" role="status" aria-live="polite">Not loaded</span>
               <span class="preview-meta__mode">READ ONLY</span>
             </div>
             <p class="reconciliation-explainer">A possible match is a comparison signal, not proof that two records describe the same event. Sources may differ, and not every record is expected to correspond exactly.</p>
-            <div id="reconciliation-content" class="reconciliation-content" aria-live="off" aria-busy="true">
-              <div class="loading-state"><span class="spinner" aria-hidden="true"></span><span>Loading existing records…</span></div>
+            <div id="reconciliation-content" class="reconciliation-content" aria-live="off" aria-busy="false">
+              <div class="comparison-idle">
+                <strong>Comparison is optional</strong>
+                <span>Load existing Spritmonitor records only when you need to compare them.</span>
+              </div>
             </div>
             <p class="reconciliation-privacy">Privacy note: record IDs, dates, odometer readings and charging details can be sensitive. This view is read-only and does not change either system.</p>
           </section>
