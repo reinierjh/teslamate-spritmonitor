@@ -268,7 +268,7 @@ test("candidate and both confirmation flows show null as unknown and preserve nu
   assert.equal(cards.length, 2);
   const regularCard = cards.find((card) => card.querySelector(".candidate-date")?.textContent === "10 December 2026");
   const cardSignals = cards.map((card) => card.querySelector(".session-signals")?.textContent || "").join(" ");
-  assert.match(cardSignals, /Unknown · not sent/);
+  assert.match(cardSignals, /Not sent/);
   assert.match(cardSignals, /0%/);
   assert.match(cardSignals, /0 min/);
   assert.match(cardSignals, /elapsed sampling time/);
@@ -282,8 +282,14 @@ test("candidate and both confirmation flows show null as unknown and preserve nu
   let confirmation = document.getElementById("dialog-summary");
   let signalItems = confirmation.querySelectorAll(".session-signal-summary-item");
   assert.equal(signalItems.length, 3);
-  assert.match(signalItems[0].textContent, /Final state of charge \(%\).*Unknown · not sent/);
-  assert.match(signalItems[1].textContent, /Estimated session duration \(minutes\).*Unknown · not sent/);
+  const sentFieldLabels = confirmation.querySelectorAll(".dialog-summary-item")
+    .map((item) => item.firstElementChild?.textContent);
+  ["Date", "Odometer", "Distance", "Energy used", "Total price", "Entry type", "Driving style", "Road types", "Tyres / trailer", "Charge type", "Measurement", "End charge", "Session duration", "Average power"]
+    .forEach((label) => assert.ok(sentFieldLabels.includes(label), `final review should name the sent field: ${label}`));
+  assert.equal(confirmation.querySelector(".confirmation-methodology")?.open, false, "methodology starts collapsed");
+  assert.match(confirmation.querySelector(".proposed-note__text")?.textContent || "", /Not available · not sent/);
+  assert.match(signalItems[0].textContent, /End charge.*Not sent/);
+  assert.match(signalItems[1].textContent, /Session duration.*Not sent/);
   assert.match(confirmation.textContent, /The server sends available previewed values/);
   assert.match(confirmation.textContent, /active charge time/);
   document.getElementById("confirm-dialog").close();
@@ -304,8 +310,13 @@ test("candidate and both confirmation flows show null as unknown and preserve nu
   confirmation = document.getElementById("dialog-summary");
   signalItems = confirmation.querySelectorAll(".session-signal-summary-item");
   assert.equal(signalItems.length, 3);
-  assert.match(signalItems[0].textContent, /Final state of charge \(%\).*0%/);
-  assert.match(signalItems[1].textContent, /Estimated session duration \(minutes\).*0 min/);
+  const manualFieldLabels = confirmation.querySelectorAll(".dialog-summary-item")
+    .map((item) => item.firstElementChild?.textContent);
+  ["Date", "Odometer", "Distance", "Energy to send", "Total price (EUR)", "Entry type", "Driving style", "Road types", "Tyres / trailer", "Charge type", "Measurement", "End charge", "Session duration", "Average power"]
+    .forEach((label) => assert.ok(manualFieldLabels.includes(label), `manual final review should name the sent field: ${label}`));
+  assert.ok(confirmation.querySelector(".manual-confirmation-note"));
+  assert.match(signalItems[0].textContent, /End charge.*0%/);
+  assert.match(signalItems[1].textContent, /Session duration.*0 min/);
   assert.match(confirmation.textContent, /elapsed sampling time/);
 
   const finalCheck = document.getElementById("dialog-confirm-check");
@@ -403,8 +414,8 @@ test("entry type uses only the backend proposal in cards and both confirmation f
 test("estimated average charging power shows exact numeric values and reasons without adding write fields", async () => {
   const cases = [
     { id: "valid", charging_power_kw: 7.123456789, charging_power_reason: "Estimated from the available session data.", expected: "7.123456789 kW" },
-    { id: "zero", charging_power_kw: 0, charging_power_reason: "A valid zero was returned.", expected: "0 kW" },
-    { id: "missing", charging_power_kw: null, charging_power_reason: "Average power is unavailable.", expected: "Unknown · not sent" },
+    { id: "zero", charging_power_kw: 0, charging_power_reason: "A valid zero was returned.", expected: "Not sent" },
+    { id: "missing", charging_power_kw: null, charging_power_reason: "Average power is unavailable.", expected: "Not sent" },
   ];
   const items = cases.flatMap(({ id, ...fields }) => [
     candidate(`power-regular-${id}`, fields),
@@ -416,10 +427,10 @@ test("estimated average charging power shows exact numeric values and reasons wi
 
   const cards = document.querySelectorAll(".candidate-card");
   const powerValue = (container) => container.querySelectorAll(".session-signal")
-    .find((item) => item.querySelector("dt")?.textContent === "Estimated average charging power")
+    .find((item) => item.querySelector("dt")?.textContent === "Average power")
     ?.querySelector("dd")?.textContent;
   const confirmationPowerValue = (container) => container.querySelectorAll(".session-signal-summary-item")
-    .find((item) => item.firstElementChild?.textContent === "Estimated average charging power")
+    .find((item) => item.firstElementChild?.textContent === "Average power")
     ?.querySelector("strong")?.textContent;
 
   for (const { id, expected, charging_power_reason: reason } of cases) {
@@ -596,7 +607,7 @@ test("automatic and manual notes are shown exactly as plain text in preview and 
       const card = cards.find((item) => item.querySelector(".candidate-write")?.dataset.candidateId === `note-${prefix}-${id}`);
       assert.ok(card, `preview card for ${prefix}-${id} should be rendered`);
       assertPlainNote(card, expectedNote(id, manual));
-      assert.match(card.querySelector(".proposed-note__copy")?.textContent || "", /server manages this note; this page does not send it/i);
+      assert.match(card.querySelector(".proposed-note__copy")?.textContent || "", /server adds this exact text to the entry/i);
     }
   }
 
@@ -609,7 +620,7 @@ test("automatic and manual notes are shown exactly as plain text in preview and 
     button.click();
     const summary = document.getElementById("dialog-summary");
     assertPlainNote(summary, expectedNote(id, false));
-    assert.match(summary.querySelector(".proposed-note__copy")?.textContent || "", /server manages this note; this page does not send it/i);
+    assert.match(summary.querySelector(".proposed-note__copy")?.textContent || "", /server adds this exact text to the entry/i);
     document.getElementById("confirm-dialog").close();
   }
 
@@ -630,7 +641,7 @@ test("automatic and manual notes are shown exactly as plain text in preview and 
     document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
     summary = document.getElementById("dialog-summary");
     assertPlainNote(summary, expectedNote(id, true));
-    assert.match(summary.querySelector(".proposed-note__copy")?.textContent || "", /server manages this note; this page does not send it/i);
+    assert.match(summary.querySelector(".proposed-note__copy")?.textContent || "", /server adds this exact text to the entry/i);
     document.getElementById("confirm-dialog").close();
   }
 
@@ -693,10 +704,14 @@ test("location is shown as exact plain text or not sent in cards and both confir
     assert.equal(location.querySelector(".location-preview__value")?.textContent, expected);
     assert.equal(location.querySelector("img"), null, "location markup must remain plain text");
     assert.ok(location.querySelector(".location-preview__reason")?.textContent.includes(reason));
-    assert.match(location.querySelector(".location-preview__warning")?.textContent || "", /Visibility in Spritmonitor may change/);
-    assert.match(location.querySelector(".location-preview__warning")?.textContent || "", /geofence name/);
-    assert.match(location.querySelector(".location-preview__copy")?.textContent || "", /server manages this opt-in \(off by default\)/i);
-    assert.match(location.querySelector(".location-preview__copy")?.textContent || "", /page does not send location data/i);
+    if (expected === "Not set · not sent") {
+      assert.match(location.querySelector(".location-preview__warning")?.textContent || "", /No location value will be sent/);
+    } else {
+      assert.match(location.querySelector(".location-preview__warning")?.textContent || "", /visible publicly if server location sharing is enabled/i);
+    }
+    assert.match(location.querySelector(".location-preview__warning-detail")?.textContent || "", /Visibility in Spritmonitor may change/);
+    assert.match(location.querySelector(".location-preview__warning-detail")?.textContent || "", /geofence name/);
+    assert.match(location.querySelector(".location-preview__copy")?.textContent || "", /location is sent only when location sharing is enabled/i);
   };
 
   for (const { id, expected, location_reason: reason } of cases) {
@@ -795,13 +810,19 @@ test("GPS position is shown exactly as plain text or not sent in both confirmati
     if (hasContext) {
       assert.equal(gps.querySelector(".gps-position__context span")?.textContent, context);
       assert.equal(gps.querySelector(".gps-position__context img"), null, "context markup must remain plain text");
-      assert.match(gps.querySelector(".gps-position__context-disclosure")?.textContent || "", /For review only; not sent unless location sharing separately enabled/);
+      assert.match(gps.querySelector(".gps-position__context-disclosure")?.textContent || "", /GPS is sent only with your consent/);
     } else {
       assert.equal(gps.querySelector(".gps-position__context"), null);
     }
-    assert.match(gps.querySelector(".gps-position__warning")?.textContent || "", /coordinates can expose a home if the exact configured location-name exclusion does not match/i);
-    assert.match(gps.querySelector(".gps-position__warning")?.textContent || "", /unknown or changed names can expose sensitive coordinates/i);
-    assert.match(gps.querySelector(".gps-position__warning")?.textContent || "", /Spritmonitor visibility may be public or change/);
+    assert.match(gps.querySelector(".gps-position__warning")?.textContent || "", /can expose a home or other private place/i);
+    const privacyCopy = [
+      gps.querySelector(".gps-position__warning")?.textContent || "",
+      container.querySelector(".location-preview__warning")?.textContent || "",
+    ].join(" ");
+    assert.match(privacyCopy, /visibility may be public or change|visible publicly/i);
+    assert.match(gps.querySelector(".gps-position__warning-detail")?.textContent || "", /exact configured location-name exclusion does not match/i);
+    assert.match(gps.querySelector(".gps-position__warning-detail")?.textContent || "", /unknown or changed names can expose sensitive coordinates/i);
+    assert.match(gps.querySelector(".gps-position__warning-detail")?.textContent || "", /Spritmonitor visibility may be public or change/);
     if (!hasContext && expected !== "Not set · not sent") {
       assert.match(gps.querySelector(".gps-position__copy")?.textContent || "", /GPS sharing cannot be requested here without a location context/i);
     } else {
@@ -815,7 +836,11 @@ test("GPS position is shown exactly as plain text or not sent in both confirmati
     for (const prefix of ["regular", "manual"]) {
       const card = cards.find((item) => item.querySelector(".candidate-write")?.dataset.candidateId === `gps-${prefix}-${id}`);
       assert.ok(card, `card for ${prefix}-${id} should be rendered`);
-      assertPosition(card, expected, reason, context);
+      if (expected === "Not set · not sent") {
+        assert.equal(card.querySelector(".gps-position"), null, "empty GPS values stay out of the compact card");
+      } else {
+        assertPosition(card, expected, reason, context);
+      }
     }
   }
 
@@ -827,7 +852,11 @@ test("GPS position is shown exactly as plain text or not sent in both confirmati
     check.dispatchEvent({ type: "change" });
     button.click();
     const summary = document.getElementById("dialog-summary");
-    assertPosition(summary, expected, reason, context);
+    if (expected === "Not set · not sent") {
+      assert.equal(summary.querySelector(".gps-position"), null, "empty GPS values stay out of the confirmation");
+    } else {
+      assertPosition(summary, expected, reason, context);
+    }
     const consent = summary.querySelector(".gps-position__consent input");
     if (expected === "Not set · not sent" || !context?.trim()) assert.equal(consent, null);
     else assert.equal(consent?.checked, false, "GPS consent starts unchecked");
@@ -842,7 +871,11 @@ test("GPS position is shown exactly as plain text or not sent in both confirmati
     check.dispatchEvent({ type: "change" });
     button.click();
     let summary = document.getElementById("dialog-summary");
-    assertPosition(summary, expected, reason, context);
+    if (expected === "Not set · not sent") {
+      assert.equal(summary.querySelector(".gps-position"), null, "empty GPS values stay out of the manual input stage");
+    } else {
+      assertPosition(summary, expected, reason, context);
+    }
     assert.equal(summary.querySelector(".gps-position__consent input"), null, "the manual input stage must not collect GPS consent yet");
 
     document.getElementById("manual-quantity").value = "9.25";
@@ -851,7 +884,11 @@ test("GPS position is shown exactly as plain text or not sent in both confirmati
     document.getElementById("manual-price").dispatchEvent({ type: "input" });
     document.getElementById("confirm-form").dispatchEvent({ type: "submit", preventDefault() {} });
     summary = document.getElementById("dialog-summary");
-    assertPosition(summary, expected, reason, context);
+    if (expected === "Not set · not sent") {
+      assert.equal(summary.querySelector(".gps-position"), null, "empty GPS values stay out of manual final review");
+    } else {
+      assertPosition(summary, expected, reason, context);
+    }
     const consent = summary.querySelector(".gps-position__consent input");
     if (expected === "Not set · not sent" || !context?.trim()) assert.equal(consent, null);
     else assert.equal(consent?.checked, false, "manual GPS consent starts unchecked on the final review");
@@ -877,7 +914,7 @@ test("GPS consent shows the exact address context even when the text location is
     const gps = container.querySelector(".gps-position");
     assert.equal(gps.querySelector(".gps-position__context span")?.textContent, context);
     assert.equal(gps.querySelector(".gps-position__context span")?.querySelector("address"), null);
-    assert.match(gps.querySelector(".gps-position__context-disclosure")?.textContent || "", /For review only; not sent unless location sharing separately enabled/);
+    assert.match(gps.querySelector(".gps-position__context-disclosure")?.textContent || "", /GPS is sent only with your consent/);
     const checkbox = gps.querySelector(".gps-position__consent input");
     if (consentExpected) assert.equal(checkbox?.checked, false);
     else assert.equal(checkbox, null);
@@ -921,7 +958,7 @@ test("direct sensitive GETs retry with token while proxy mode never sends a brow
     assert.ok(initial, `direct mode should try ${path}`);
     assert.equal(initial.headers["x-sync-api-token"], undefined, `${path} sends no token when none has been entered`);
   });
-  assert.match(direct.document.getElementById("access-copy").textContent, /token is needed to load the preview, comparison and settings/i);
+  assert.match(direct.document.getElementById("access-copy").textContent, /enter your API token to load private data and confirm changes/i);
   assert.match(direct.document.getElementById("candidate-list").textContent, /Enter your API token, then refresh the preview/i);
   assert.match(direct.document.getElementById("reconciliation-content").textContent, /Enter your API token, then refresh the comparison/i);
   assert.match(direct.document.getElementById("tyre-history").textContent, /Enter your API token, then finish entering it to refresh vehicle settings/i);
@@ -985,8 +1022,8 @@ test("GPS inclusion requires fresh explicit consent in normal and manual writes"
   let consent = normal.document.querySelector(".gps-position__consent input");
   assert.ok(consent, "normal final review should offer GPS consent when coordinates exist");
   assert.equal(consent.checked, false, "GPS consent defaults to unchecked");
-  assert.match(normal.document.querySelector(".gps-position__warning")?.textContent || "", /can expose a home/);
-  assert.match(normal.document.querySelector(".gps-position__consent")?.textContent || "", /not for my home or another private place/);
+  assert.match(normal.document.querySelector(".gps-position__warning")?.textContent || "", /can expose a home/i);
+  assert.match(normal.document.querySelector(".gps-position__consent")?.textContent || "", /not from my home or another private place/);
 
   consent.checked = true;
   normal.document.getElementById("dialog-cancel").click();
@@ -1046,4 +1083,28 @@ test("GPS inclusion requires fresh explicit consent in normal and manual writes"
   for (const mock of [normal, optedIn, manual]) {
     assert.ok(mock.requests.every(({ url }) => url.startsWith("/api/v1/")), "all write endpoints are mocked; no live network is used");
   }
+});
+
+test("compact review details keep every confirmation action reachable on short screens", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "styles.css"), "utf8");
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const dialog = html.match(/<dialog id="confirm-dialog"[\s\S]*?<\/dialog>/)?.[0];
+  assert.ok(dialog, "native modal is present");
+  const scrollRegion = dialog.match(/<div class="dialog-scroll">([\s\S]*?)<\/div>\s*<div class="dialog-actions">/);
+  assert.ok(scrollRegion, "review content scrolls separately from the action row");
+  assert.match(scrollRegion[1], /id="dialog-summary"/);
+  assert.match(scrollRegion[1], /id="dialog-confirm-check"/);
+  assert.match(dialog, /id="dialog-close"[\s\S]*id="dialog-cancel"[\s\S]*id="dialog-submit"/);
+  assert.match(dialog, /id="dialog-title" tabindex="-1"/);
+  assert.match(css, /\.confirm-dialog\s*\{[^}]*max-height:\s*calc\(100vh/);
+  assert.match(css, /@supports\s*\(height:\s*100dvh\)[\s\S]*max-height:\s*calc\(100dvh/);
+  assert.match(css, /\.dialog-scroll\s*\{[^}]*overflow-y:\s*auto/);
+  assert.match(css, /\.dialog-actions\s*\{[^}]*flex:\s*0 0 auto/);
+  assert.match(css, /\.dialog-scroll :focus-visible\s*\{[^}]*scroll-margin-block/);
+  assert.match(css, /\.confirm-dialog\s*\{[^}]*overflow-x:\s*hidden/);
+  assert.match(css, /width:\s*min\(478px,\s*calc\(100% - 32px/);
+  assert.match(app, /function disclosure\(title, className = "compact-details"\)/);
+  assert.match(app, /confirmation-methodology/);
+  assert.match(app, /candidate-details/);
 });

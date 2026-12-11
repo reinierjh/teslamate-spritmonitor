@@ -128,6 +128,20 @@
     return node;
   }
 
+  function disclosure(title, className = "compact-details") {
+    const details = element("details", className);
+    const summary = element("summary", "compact-details__summary", title);
+    const content = element("div", "compact-details__content");
+    details.append(summary, content);
+    return { details, content };
+  }
+
+  function appendSummaryValue(target, label, value, className = "") {
+    const item = element("div", `dialog-summary-item${className ? ` ${className}` : ""}`);
+    item.append(element("span", "", label), element("strong", "", value));
+    target.append(item);
+  }
+
   function showError(container, message) {
     container.replaceChildren(element("p", "setting-error", message));
   }
@@ -195,8 +209,8 @@
     const managed = state.proxyManagedAuth;
     el("token-entry").hidden = managed;
     el("access-copy").textContent = managed
-      ? "Your authenticated proxy manages access. You do not need a separate API token."
-      : "In direct mode, a token is needed to load the preview, comparison and settings. Enter it here; refresh the preview and comparison, and settings reload when token entry is complete. The token stays in this tab and is never stored.";
+      ? "Authenticated proxy active. No separate API token is needed."
+      : "Enter your API token to load private data and confirm changes. It stays in this tab only.";
     status.textContent = ready ? "Token stays in this tab only" : "No token entered";
     status.parentElement.dataset.ready = String(ready);
     el("token-note").dataset.ready = String(ready);
@@ -213,12 +227,12 @@
         note.textContent = !state.uiConfigResolved
           ? "Checking access settings…"
           : !authReady
-            ? "Enter your token to continue."
+            ? "Enter the token above to continue."
           : checkbox?.checked
             ? ""
             : button.dataset.manualReview === "true"
-              ? "Check each source segment before entering your totals."
-              : "Tick the box after checking the details.";
+              ? "Review every source segment before entering totals."
+              : "Review the values, then tick to continue.";
         note.hidden = Boolean(authReady && checkbox?.checked);
       }
     });
@@ -461,16 +475,18 @@
   }
 
   function sessionSignalValue(value, unit) {
-    return typeof value === "number" && Number.isFinite(value)
-      ? `${numberLabel(value, 2)}${unit === "%" ? "%" : ` ${unit}`}`
-      : "Unknown · not sent";
+    const isPercent = unit === "%";
+    const isValid = typeof value === "number" && Number.isFinite(value)
+      && (isPercent ? Number.isInteger(value) && value >= 0 && value <= 100
+        : Number.isInteger(value) && value >= 0);
+    return isValid ? `${numberLabel(value, 2)}${isPercent ? "%" : ` ${unit}`}` : "Not sent";
   }
 
   function chargingPowerValue(candidate) {
     const value = candidate?.charging_power_kw;
-    return typeof value === "number" && Number.isFinite(value)
+    return typeof value === "number" && Number.isFinite(value) && value > 0
       ? `${String(value)} kW`
-      : "Unknown · not sent";
+      : "Not sent";
   }
 
   function chargingPowerReason(candidate) {
@@ -486,15 +502,12 @@
 
   function appendSessionSignalFields(target, candidate) {
     [
-      ["Final state of charge (%)", sessionSignalValue(candidate?.end_percent, "%")],
-      ["Estimated session duration (minutes)", sessionSignalValue(candidate?.charging_duration_min, "min")],
-      ["Estimated average charging power", chargingPowerValue(candidate)],
+      ["End charge", sessionSignalValue(candidate?.end_percent, "%")],
+      ["Session duration", sessionSignalValue(candidate?.charging_duration_min, "min")],
+      ["Average power", chargingPowerValue(candidate)],
     ].forEach(([label, value]) => {
-      const item = element("div", "dialog-summary-item session-signal-summary-item");
-      item.append(element("span", "", label), element("strong", "", value));
-      target.append(item);
+      appendSummaryValue(target, label, value, "session-signal-summary-item");
     });
-    appendChargingPowerReason(target, candidate);
   }
 
   function sessionSignalExplanation() {
@@ -506,16 +519,18 @@
     panel.setAttribute("aria-label", "Final state of charge, estimated session duration and estimated average charging power");
     const values = element("dl", "session-signals__grid");
     [
-      ["Final state of charge (%)", sessionSignalValue(candidate?.end_percent, "%")],
-      ["Estimated session duration (minutes)", sessionSignalValue(candidate?.charging_duration_min, "min")],
-      ["Estimated average charging power", chargingPowerValue(candidate)],
+      ["End charge", sessionSignalValue(candidate?.end_percent, "%")],
+      ["Session duration", sessionSignalValue(candidate?.charging_duration_min, "min")],
+      ["Average power", chargingPowerValue(candidate)],
     ].forEach(([label, value]) => {
       const item = element("div", "session-signal");
       item.append(element("dt", "", label), element("dd", "", value));
       values.append(item);
     });
-    panel.append(values, element("p", "session-signals__note", sessionSignalExplanation()));
-    appendChargingPowerReason(panel, candidate);
+    const method = disclosure("How these values are estimated", "session-signals__details");
+    method.content.append(element("p", "session-signals__note", sessionSignalExplanation()));
+    appendChargingPowerReason(method.content, candidate);
+    panel.append(values, method.details);
     return panel;
   }
 
@@ -561,10 +576,6 @@
     return panel;
   }
 
-  function appendEntryTypeConfirmationNote(target) {
-    target.append(element("p", "entry-type__dialog-note", entryTypeExplanation()));
-  }
-
   function measurementSourceValue(candidate, manualReview = false) {
     const source = manualReview ? candidate?.manual_measurement_source : candidate?.measurement_source;
     return source === "vehicle"
@@ -595,7 +606,7 @@
       element("span", "", "Measurement"),
       element("strong", "", measurementSourceValue(candidate, manualReview)),
     );
-    target.append(item, element("p", "measurement-source__dialog-warning", measurementSourceWarning(manualReview)));
+    target.append(item);
   }
 
   function proposedNoteValue(candidate, manualReview) {
@@ -609,7 +620,7 @@
     panel.append(
       element("span", "proposed-note__label", "Note to Spritmonitor"),
       element("p", "proposed-note__text", proposedNoteValue(candidate, manualReview)),
-      element("p", "proposed-note__copy", "The server manages this note; this page does not send it."),
+      element("p", "proposed-note__copy", "The server adds this exact text to the entry."),
     );
     return panel;
   }
@@ -618,6 +629,50 @@
     const panel = renderProposedNote(candidate, manualReview);
     panel.classList.add("proposed-note--dialog");
     target.append(panel);
+  }
+
+  function appendCoreWriteFields(target, candidate, { manualReview = false, manualValues = null } = {}) {
+    const energy = manualValues
+      ? `${exactManualNumber(manualValues.quantity_kwh)} kWh`
+      : manualReview
+        ? "Enter after review"
+        : hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : "Not sent";
+    const price = manualValues
+      ? `${exactManualNumber(manualValues.price)}${currencyCode(candidate) ? ` ${currencyCode(candidate)}` : ""}`
+      : manualReview
+        ? "Enter after review"
+        : costPresentation(candidate).value;
+    [
+      ["Date", dateLabel(candidate.date)],
+      ["Odometer", candidate.odometer_km === undefined ? "Not sent" : `${numberLabel(candidate.odometer_km)} km`],
+      ["Distance", candidate.trip_km === null || candidate.trip_km === undefined ? "Not sent" : `${numberLabel(candidate.trip_km, 1)} km`],
+      [manualReview ? manualValues ? "Energy to send" : "Energy to enter" : "Energy used", energy],
+      [manualReview ? manualValues ? manualPriceLabel(candidate) : "Price to enter" : "Total price", price],
+      ["Entry type", entryTypePresentation(candidate).value],
+      ["Driving style", drivingStyleLabel(candidate)],
+      ["Road types", streetTypesLabel(candidate)],
+      ["Tyres / trailer", otherAttributeLabel(candidate)],
+      ["Charge type", chargeTypeSendValue(candidate)],
+    ].forEach(([label, value]) => appendSummaryValue(target, label, value));
+    appendMeasurementSourceConfirmation(target, candidate, manualReview);
+    appendSessionSignalFields(target, candidate);
+  }
+
+  function appendConfirmationMethodology(target, candidate, { manualReview = false, inputStage = false } = {}) {
+    const method = disclosure("How values are worked out", "confirmation-methodology");
+    method.content.append(
+      element("p", "session-signals__confirmation-note", sessionSignalExplanation()),
+      element("p", "measurement-source__dialog-warning", measurementSourceWarning(manualReview)),
+      element("p", "charge-type__dialog-note", chargeTypeExplanation(candidate)),
+      element("p", "entry-type__dialog-note", entryTypeExplanation()),
+    );
+    const reason = chargingPowerReason(candidate);
+    if (reason) method.content.append(element("p", "session-signal-reason", `Average charging power: ${reason}`));
+    if (manualReview) {
+      method.content.append(element("p", "manual-confirmation-note", "Manual energy and price are entered by you and may not be TeslaMate-derived estimates."));
+      if (inputStage) method.content.append(renderSplitSessions(candidate));
+    }
+    target.append(method.details);
   }
 
   function locationValue(candidate) {
@@ -631,7 +686,7 @@
       : "";
   }
 
-  function renderLocation(candidate) {
+  function renderLocation(candidate, gpsPresent = false) {
     const panel = element("section", "location-preview");
     panel.setAttribute("aria-label", "Proposed location");
     const heading = element("div", "location-preview__heading");
@@ -641,17 +696,30 @@
     );
     panel.append(heading);
     const reason = locationReason(candidate);
-    if (reason) panel.append(element("p", "location-preview__reason", `Reason: ${reason}`));
+    const hasLocation = locationValue(candidate) !== "Not set · not sent";
+    const method = disclosure("Location privacy", "location-preview__details");
+    if (reason) method.content.append(element("p", "location-preview__reason", `Reason: ${reason}`));
+    method.content.append(
+      element("p", "location-preview__warning-detail", "Visibility in Spritmonitor may change. A location can include a geofence name; unknown or mixed locations are omitted."),
+      element("p", "location-preview__copy", "Server-managed: the location is sent only when location sharing is enabled."),
+    );
     panel.append(
-      element("p", "location-preview__warning", "Visibility in Spritmonitor may change; a location can include a geofence name. Unknown or mixed locations are omitted."),
-      element("p", "location-preview__copy", "The server manages this opt-in (off by default); this page does not send location data."),
+      element("p", "location-preview__warning", hasLocation
+        ? gpsPresent
+          ? "May be visible publicly if server location sharing is enabled; GPS needs separate consent."
+          : "May be visible publicly if server location sharing is enabled."
+        : "No location value will be sent."),
+      method.details,
     );
     return panel;
   }
 
   function appendLocationConfirmation(target, candidate) {
-    const panel = renderLocation(candidate);
+    const panel = renderLocation(candidate, hasPosition(candidate));
     panel.classList.add("location-preview--dialog");
+    if (locationValue(candidate) !== "Not set · not sent") {
+      panel.querySelector(".location-preview__warning").id = "dialog-location-privacy-warning";
+    }
     target.append(panel);
   }
 
@@ -675,7 +743,7 @@
     return typeof context === "string" && context.trim() ? context : "";
   }
 
-  function renderGpsPosition(candidate) {
+  function renderGpsPosition(candidate, locationPresent = false) {
     const panel = element("section", "gps-position");
     panel.setAttribute("aria-label", "Proposed GPS coordinates");
     const heading = element("div", "gps-position__heading");
@@ -685,27 +753,33 @@
     );
     panel.append(heading);
     const reason = positionReason(candidate);
-    if (reason) panel.append(element("p", "gps-position__reason", `Reason: ${reason}`));
     const context = positionContext(candidate);
     if (hasPosition(candidate) && context) {
       const contextLine = element("p", "gps-position__context");
       contextLine.append(element("strong", "", "Location context: "), element("span", "", context));
-      panel.append(contextLine, element("p", "gps-position__context-disclosure", "For review only; not sent unless location sharing separately enabled."));
+      panel.append(contextLine, element("p", "gps-position__context-disclosure", "Review only. GPS is sent only with your consent."));
     } else if (hasPosition(candidate)) {
       panel.append(element("p", "gps-position__context-missing", "Location context is unavailable; GPS sharing consent cannot be given."));
     }
-    panel.append(
-      element("p", "gps-position__warning", "These GPS coordinates can expose a home if the exact configured location-name exclusion does not match. Unknown or changed names can expose sensitive coordinates; Spritmonitor visibility may be public or change."),
+    const method = disclosure("GPS privacy details", "gps-position__details");
+    method.content.append(
+      element("p", "gps-position__warning-detail", "These GPS coordinates can expose a home if the exact configured location-name exclusion does not match. Unknown or changed names can expose sensitive coordinates; Spritmonitor visibility may be public or change."),
       element("p", "gps-position__copy", hasPosition(candidate) && !context
         ? "GPS sharing cannot be requested here without a location context; this page does not send coordinates."
         : "The server may include GPS only when explicitly configured and omits empty, unknown or mixed location names; this page does not send coordinates."),
     );
+    if (reason) method.content.append(element("p", "gps-position__reason", `Reason: ${reason}`));
+    const warning = element("p", "gps-position__warning", locationPresent
+      ? "Exact coordinates can expose a home or other private place."
+      : "Exact coordinates can expose a home or other private place. Visibility may be public or change.");
+    panel.append(warning, method.details);
     return panel;
   }
 
   function appendGpsPositionConfirmation(target, candidate, allowPositionConsent = false) {
     state.positionConsentInput = null;
-    const panel = renderGpsPosition(candidate);
+    if (!hasPosition(candidate)) return;
+    const panel = renderGpsPosition(candidate, locationValue(candidate) !== "Not set · not sent");
     panel.classList.add("gps-position--dialog");
     if (allowPositionConsent && hasPosition(candidate) && positionContext(candidate)) {
       const warning = panel.querySelector(".gps-position__warning");
@@ -714,12 +788,15 @@
       checkbox.id = "include-position";
       checkbox.type = "checkbox";
       checkbox.checked = false;
-      checkbox.setAttribute("aria-describedby", warning.id);
+      const descriptionIds = [warning.id];
+      const locationWarning = target.querySelector(".location-preview--dialog .location-preview__warning");
+      if (locationWarning?.id) descriptionIds.push(locationWarning.id);
+      checkbox.setAttribute("aria-describedby", descriptionIds.join(" "));
       state.positionConsentInput = checkbox;
       const consent = element("label", "gps-position__consent");
       consent.append(
         checkbox,
-        element("span", "", "I confirm these coordinates are not for my home or another private place, and I want the server to include them."),
+        element("span", "", "I confirm these are not from my home or another private place, and consent to include them."),
       );
       panel.append(consent);
     }
@@ -753,17 +830,13 @@
     return panel;
   }
 
-  function appendChargeTypeConfirmationNote(target, candidate) {
-    target.append(element("p", "charge-type__dialog-note", chargeTypeExplanation(candidate)));
-  }
-
   function renderCost(candidate, manualReview = false) {
     const cost = manualReview
-      ? {
+        ? {
           kind: "incomplete",
-          label: "Suggested total price · uncertain",
+          label: "Suggested price · check it",
           value: priceText(candidate) ? formatPrice(candidate) : "No proposed total",
-          note: "Preview only. Check the source records and enter the total price yourself; no total is automatically fixed.",
+          note: "Suggestion only. Enter the total price yourself.",
         }
       : costPresentation(candidate);
     const panel = element("div", `candidate-cost candidate-cost--${cost.kind}`);
@@ -917,45 +990,54 @@
     head.append(heading, badge);
     body.append(head);
 
-    const metrics = element("dl", "candidate-metrics");
+    const metrics = element("dl", "candidate-metrics candidate-metrics--core");
     appendMetric(metrics, "Odometer", candidate.odometer_km === undefined ? "—" : `${numberLabel(candidate.odometer_km)} km`);
     appendMetric(metrics, "Distance", candidate.trip_km === null || candidate.trip_km === undefined ? "—" : `${numberLabel(candidate.trip_km, 1)} km`);
-    appendMetric(metrics, manualCandidate ? "Suggested energy" : "Energy used (est.)", hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : manualCandidate ? "No suggestion" : "—");
-    appendMetric(metrics, "Driving style", drivingStyleLabel(candidate));
-    appendMetric(metrics, "Road types", streetTypesLabel(candidate));
-    appendMetric(metrics, "Tyres / trailer", otherAttributeLabel(candidate), "metric--attributes");
+    appendMetric(metrics, manualCandidate ? "Suggested energy" : "Energy used", hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : manualCandidate ? "No suggestion" : "—");
     body.append(metrics);
-    body.append(renderSessionSignals(candidate));
-    body.append(renderChargeType(candidate));
-    body.append(renderEntryType(candidate));
-    body.append(renderMeasurementSource(candidate, manualCandidate));
-    body.append(renderProposedNote(candidate, manualCandidate));
-    body.append(renderLocation(candidate));
-    body.append(renderGpsPosition(candidate));
     body.append(renderCost(candidate, manualCandidate));
 
-    if (manualCandidate) body.append(renderSplitSessions(candidate));
+    if (hasPosition(candidate)) {
+      const gps = renderGpsPosition(candidate);
+      gps.classList.add("gps-position--card");
+      body.append(gps);
+    }
 
     if (candidate.status === "review_required") {
       body.append(element(
         "p",
         "candidate-distance-note",
-        "This distance is provisional and calculated from the latest Spritmonitor session. After an earlier entry is written, the distance is recalculated when you refresh the preview.",
+        "Distance is provisional; it is recalculated after an earlier entry is written.",
       ));
     }
 
     const trailerPeriod = renderTrailerPeriod(candidate);
-    if (trailerPeriod) body.append(trailerPeriod);
     const groupGrowth = renderGroupGrowth(candidate);
-    if (groupGrowth) body.append(groupGrowth);
 
     const reasons = Array.isArray(candidate.reasons) ? candidate.reasons.slice() : [];
     if (candidate.reason) reasons.unshift(candidate.reason);
+
+    const extraDetails = disclosure("More details", "candidate-details");
+    extraDetails.content.append(
+      renderSessionSignals(candidate),
+      renderChargeType(candidate),
+      renderEntryType(candidate),
+      renderMeasurementSource(candidate, manualCandidate),
+      renderProposedNote(candidate, manualCandidate),
+      renderLocation(candidate),
+    );
+    if (manualCandidate) extraDetails.content.append(renderSplitSessions(candidate));
+    if (trailerPeriod) extraDetails.content.append(trailerPeriod);
+    if (groupGrowth) extraDetails.content.append(groupGrowth);
     if (reasons.length) {
       const list = element("ul", "candidate-reasons");
-      reasons.forEach((reason) => list.append(element("li", "", translatedReason(reason))));
-      body.append(list);
+      const visibleReason = blocked && !costBlocked ? translatedReason(reasons[0]) : "";
+      [...new Set(reasons.map(translatedReason))]
+        .filter((reason) => reason && reason !== visibleReason)
+        .forEach((reason) => list.append(element("li", "", reason)));
+      if (list.children.length) extraDetails.content.append(list);
     }
+    body.append(extraDetails.details);
 
     if (manualReady || (eligible && candidate.candidate_id)) {
       const actions = element("div", "candidate-actions");
@@ -964,8 +1046,8 @@
       checkbox.type = "checkbox";
       checkbox.addEventListener("change", updateWriteGates);
       label.append(checkbox, element("span", "", manualCandidate
-        ? "I checked each source segment and will enter the totals manually."
-        : "I have reviewed these details."));
+        ? "I checked the source segments and will enter the totals."
+        : "I am ready to review this entry."));
       const writeButton = element("button", "button button--write candidate-write", manualCandidate ? "Enter totals" : "Confirm entry");
       writeButton.type = "button";
       writeButton.dataset.candidateId = candidate.candidate_id;
@@ -976,17 +1058,15 @@
       actions.append(label, writeButton);
       body.append(actions);
       const note = element("p", "write-gate-note", manualCandidate
-        ? "Check each source segment before entering your totals."
-        : "Enter your token to continue.");
+        ? "Review the source segments before entering totals."
+        : "Enter the token above to continue.");
       body.append(note);
     } else if (manualCandidate) {
-      body.append(element("p", "candidate-cost-block-note", "Manual review is unavailable because the candidate is missing its write reference. Refresh the preview before continuing."));
-    } else if (costBlocked) {
-      body.append(element("p", "candidate-cost-block-note", ambiguousZero
-        ? "This may be a free charge or an unknown cost; it cannot be confirmed as €0."
-        : "Writing is disabled until the full amount and a verified currency are available."));
+      body.append(element("p", "candidate-cost-block-note", "Manual review is unavailable. Refresh the preview."));
+    } else if (blocked && reasons.length && !costBlocked) {
+      body.append(element("p", "candidate-cost-block-note", translatedReason(reasons[0])));
     } else if (energyBlocked) {
-      body.append(element("p", "candidate-cost-block-note", "Writing is disabled because TeslaMate energy is unavailable for this incomplete session group."));
+      body.append(element("p", "candidate-cost-block-note", "TeslaMate energy is missing for this incomplete session group."));
     } else if (candidate.write_status?.status) {
       body.append(element("p", "candidate-session", `Write attempt: ${candidate.write_status.status}.`));
     }
@@ -1396,21 +1476,18 @@
   function renderManualInputStage(candidate, initialValues = null) {
     const summary = el("dialog-summary");
     summary.replaceChildren();
-    appendMeasurementSourceConfirmation(summary, candidate, true);
+    appendCoreWriteFields(summary, candidate, { manualReview: true });
+    appendSummaryValue(
+      summary,
+      "Energy suggestion · preview",
+      hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : "No suggestion",
+    );
+    appendSummaryValue(summary, "Price suggestion · preview", priceText(candidate) ? formatPrice(candidate) : "No suggestion");
     appendProposedNoteConfirmation(summary, candidate, true);
     appendLocationConfirmation(summary, candidate);
     appendGpsPositionConfirmation(summary, candidate);
-    const entryType = element("div", "dialog-summary-item entry-type-summary-item");
-    entryType.append(
-      element("span", "", "Entry type"),
-      element("strong", "", entryTypePresentation(candidate).value),
-    );
-    summary.append(entryType);
-    appendEntryTypeConfirmationNote(summary);
-    appendSessionSignalFields(summary, candidate);
-    summary.append(element("p", "session-signals__confirmation-note", sessionSignalExplanation()));
 
-    const quantityLabel = element("label", "manual-field__label", "Total energy used (kWh)");
+    const quantityLabel = element("label", "manual-field__label", "Energy used (kWh)");
     quantityLabel.htmlFor = "manual-quantity";
     const quantityInput = document.createElement("input");
     quantityInput.id = "manual-quantity";
@@ -1451,19 +1528,20 @@
     fields.append(quantityField, priceField);
     summary.append(fields);
 
-    const note = element("p", "manual-currency-note", "Use the currency configured for this vehicle in Spritmonitor. A zero total price is allowed, but enter 0 yourself; blank values are never filled in automatically.");
+    const note = element("p", "manual-currency-note", "Use the vehicle's Spritmonitor currency. Enter 0 explicitly if the total price was zero.");
     summary.append(note);
-    const entryStatus = element("p", "manual-entry-status", "Enter both values. Enter 0 explicitly if the total price was zero.");
+    const entryStatus = element("p", "manual-entry-status", "Both values are required.");
     entryStatus.id = "manual-entry-status";
     entryStatus.setAttribute("role", "status");
     entryStatus.setAttribute("aria-live", "polite");
     summary.append(entryStatus);
+    appendConfirmationMethodology(summary, candidate, { manualReview: true, inputStage: true });
 
     confirmCheck.checked = false;
     dialogCheckLabel.hidden = true;
     dialogEdit.hidden = true;
     el("dialog-title").textContent = "Enter reviewed totals";
-    el("confirm-form").querySelector(".dialog-copy").textContent = "Check every TeslaMate source segment, then enter the final total yourself. Preview suggestions may be incomplete or incorrect.";
+    el("confirm-form").querySelector(".dialog-copy").textContent = "Review the source records and enter the totals you want to send.";
     dialogSubmit.replaceChildren(document.createTextNode("Review values"));
     dialogSubmit.append(element("span", "", "↗"));
     updateWriteGates();
@@ -1474,32 +1552,13 @@
   function renderManualConfirmation(values, candidate) {
     const summary = el("dialog-summary");
     summary.replaceChildren();
-    const exact = [
-      ["Energy to send", `${exactManualNumber(values.quantity_kwh)} kWh`],
-      [manualPriceLabel(candidate), exactManualNumber(values.price)],
-      ["Measurement", measurementSourceValue(candidate, true)],
-      ["Entry type", entryTypePresentation(candidate).value],
-      ["Charge type (inferred)", chargeTypeSendValue(candidate)],
-      ["Driving style", drivingStyleLabel(candidate)],
-      ["Road types", streetTypesLabel(candidate)],
-      ["Tyres / trailer", otherAttributeLabel(candidate)],
-    ];
-    exact.forEach(([label, value]) => {
-      const item = element("div", "dialog-summary-item");
-      item.append(element("span", "", label), element("strong", "manual-confirmed-value", value));
-      summary.append(item);
-    });
+    appendCoreWriteFields(summary, candidate, { manualReview: true, manualValues: values });
     appendProposedNoteConfirmation(summary, candidate, true);
     appendLocationConfirmation(summary, candidate);
     appendGpsPositionConfirmation(summary, candidate, true);
-    appendSessionSignalFields(summary, candidate);
-    summary.append(element("p", "session-signals__confirmation-note", sessionSignalExplanation()));
-    summary.append(element("p", "manual-confirmation-note", "These exact numbers will be sent. The energy and price below are not recalculated."));
-    summary.append(element("p", "measurement-source__dialog-warning", measurementSourceWarning(true)));
-    appendChargeTypeConfirmationNote(summary, candidate);
-    appendEntryTypeConfirmationNote(summary);
+    appendConfirmationMethodology(summary, candidate, { manualReview: true });
     el("dialog-title").textContent = "Confirm these totals?";
-    el("confirm-form").querySelector(".dialog-copy").textContent = "Review the exact values before allowing this manual entry to be sent to Spritmonitor.";
+    el("confirm-form").querySelector(".dialog-copy").textContent = "These exact values will be sent. Check them before confirming.";
     dialogCheckLabel.querySelector("span").textContent = "I confirm these exact values may be added to Spritmonitor.";
     dialogCheckLabel.hidden = false;
     dialogEdit.hidden = false;
@@ -1507,7 +1566,7 @@
     dialogSubmit.replaceChildren(document.createTextNode("Confirm and write "));
     dialogSubmit.append(element("span", "", "↗"));
     updateWriteGates();
-    confirmCheck.focus();
+    el("dialog-title").focus();
   }
 
   function openManualReview(candidate) {
@@ -1565,35 +1624,14 @@
     dialogSubmit.append(element("span", "", "↗"));
     const summary = el("dialog-summary");
     summary.replaceChildren();
-    const fields = [
-      ["Date", dateLabel(candidate.date)],
-      ["Odometer", `${numberLabel(candidate.odometer_km)} km`],
-      ["Distance", candidate.trip_km === null || candidate.trip_km === undefined ? "—" : `${numberLabel(candidate.trip_km, 1)} km`],
-      ["Energy used (est.)", hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : "—"],
-      ["Total charging cost", costPresentation(candidate).value],
-      ["Measurement", measurementSourceValue(candidate)],
-      ["Entry type", entryTypePresentation(candidate).value],
-      ["Charge type (inferred)", chargeTypeSendValue(candidate)],
-      ["Driving style", drivingStyleLabel(candidate)],
-      ["Road types", streetTypesLabel(candidate)],
-      ["Tyres / trailer", otherAttributeLabel(candidate)],
-    ];
-    fields.forEach(([label, value]) => {
-      const item = element("div", "dialog-summary-item");
-      item.append(element("span", "", label), element("strong", "", value));
-      summary.append(item);
-    });
+    appendCoreWriteFields(summary, candidate);
     appendProposedNoteConfirmation(summary, candidate, false);
     appendLocationConfirmation(summary, candidate);
     appendGpsPositionConfirmation(summary, candidate, true);
-    appendSessionSignalFields(summary, candidate);
-    summary.append(element("p", "session-signals__confirmation-note", sessionSignalExplanation()));
-    summary.append(element("p", "measurement-source__dialog-warning", measurementSourceWarning()));
-    appendChargeTypeConfirmationNote(summary, candidate);
-    appendEntryTypeConfirmationNote(summary);
+    appendConfirmationMethodology(summary, candidate);
     updateWriteGates();
     confirmDialog.showModal();
-    confirmCheck.focus();
+    el("dialog-title").focus();
   }
 
   async function writeCandidate(event) {
