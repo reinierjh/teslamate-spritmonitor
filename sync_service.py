@@ -575,6 +575,34 @@ def _charge_datetime(value: Any, timezone: ZoneInfo) -> datetime | None:
         return None
 
 
+def _explicit_charge_datetime(value: Any) -> datetime | None:
+    """Parse an API timestamp only when it carries an explicit timezone offset."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(datetime_timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _charge_end_percent(charge: dict[str, Any]) -> int | None:
+    details = charge.get("battery_details")
+    value = details.get("end_battery_level") if isinstance(details, dict) else None
+    # TeslaMateApi's charge-list SQL selects end_battery_level directly (no COALESCE).
+    # Keep an actual 0% reading; null/missing and out-of-range values are not proposals.
+    return value if type(value) is int and 0 <= value <= 100 else None
+
+
+def _charge_duration(charge: dict[str, Any]) -> int | None:
+    value = charge.get("duration_min")
+    # The API selects duration_min directly. Zero is a representable short elapsed
+    # interval; booleans and non-integer values are not valid durations.
+    return value if type(value) is int and value >= 0 else None
+
+
 def _charge_date(charge: dict[str, Any], timezone: ZoneInfo) -> date | None:
     dt = _charge_datetime(charge.get("start_date"), timezone)
     return dt.date() if dt is not None else None
@@ -1003,6 +1031,69 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
         dates = sorted(set(start_dates) | set(end_dates))
         last_end_date = _charge_datetime(entries[-1][0].get("end_date"), timezone).date()
         ids = [str(item[0].get("charge_id", "")) for item in entries]
+        # Spritmonitor's percent is the end-of-charge SoC for the chronologically
+        # last session, not an average or a sum across a same-odometer group.
+        last_charge = entries[-1][0]
+        end_percent = _charge_end_percent(last_charge)
+        percent_inputs = [
+            [str(charge.get("charge_id", "")), charge.get("end_date"),
+             (charge.get("battery_details", {}).get("end_battery_level")
+              if isinstance(charge.get("battery_details"), dict) else None),
+             "valid" if _charge_end_percent(charge) is not None else "missing_or_invalid"]
+            for charge, *_ in entries
+        ]
+        percent_input_fingerprint = hashlib.sha256(json.dumps(
+            percent_inputs, separators=(",", ":"), ensure_ascii=False, default=str
+        ).encode("utf-8")).hexdigest()
+
+        # duration_min is TeslaMate's elapsed first-to-last sample duration, not
+        # continuous measured charger-on time. Sum only the per-session durations;
+        # never include gaps between sessions. Refuse a total if timestamps are
+        # naive/invalid, sessions overlap, or IDs are duplicated.
+        duration_values = [_charge_duration(charge) for charge, *_ in entries]
+        duration_intervals = [
+            (_explicit_charge_datetime(charge.get("start_date")),
+             _explicit_charge_datetime(charge.get("end_date")))
+            for charge, *_ in entries
+        ]
+        interval_order = sorted(
+            (start, end) for start, end in duration_intervals
+            if start is not None and end is not None
+        )
+        duplicate_charge_ids = len(ids) != len(set(ids))
+        overlaps = any(
+            current_start < previous_end
+            for (_, previous_end), (current_start, _) in zip(interval_order, interval_order[1:])
+        )
+        valid_duration_total = (
+            all(value is not None for value in duration_values)
+            and len(interval_order) == len(entries)
+            and all(start < end for start, end in duration_intervals)
+            and not overlaps
+            and not duplicate_charge_ids
+        )
+        charging_duration_min = sum(duration_values) if valid_duration_total else None
+        duration_inputs = [
+            [str(charge.get("charge_id", "")), charge.get("start_date"), charge.get("end_date"),
+             charge.get("duration_min"), "valid" if duration is not None else "missing_or_invalid"]
+            for (charge, *_), duration in zip(entries, duration_values)
+        ]
+        charging_duration_input_fingerprint = hashlib.sha256(json.dumps(
+            duration_inputs, separators=(",", ":"), ensure_ascii=False, default=str
+        ).encode("utf-8")).hexdigest()
+        if charging_duration_min is not None:
+            charging_duration_note = (
+                "Sum of TeslaMate duration_min elapsed sample intervals; session gaps are excluded; "
+                "this is not verified continuous charger-on time"
+            )
+        elif overlaps:
+            charging_duration_note = "Omitted because TeslaMate sessions overlap"
+        elif duplicate_charge_ids:
+            charging_duration_note = "Omitted because duplicate charge IDs make the session set ambiguous"
+        elif len(interval_order) != len(entries) or any(start >= end for start, end in duration_intervals):
+            charging_duration_note = "Omitted because every session needs valid timezone-aware start/end timestamps"
+        else:
+            charging_duration_note = "Omitted because every session needs a valid duration_min"
         missing_used_ids = [str(charge.get("charge_id", "")) for charge, _, _, status, _, _ in entries if status == "missing"]
         invalid_used_ids = [str(charge.get("charge_id", "")) for charge, _, _, status, _, _ in entries if status == "invalid"]
         energy_used_status = "invalid" if invalid_used_ids else "missing" if missing_used_ids else "valid"
@@ -1065,6 +1156,8 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
                 "charge_energy_used": charge.get("charge_energy_used"),
                 "charge_energy_added": charge.get("charge_energy_added"),
                 "cost": charge.get("cost"),
+                "battery_details": charge.get("battery_details"),
+                "duration_min": charge.get("duration_min"),
                 "energy_used_uncertain": used_status != "valid",
                 "cost_uncertain": session_cost_status != "valid",
                 "overlap_uncertain": len(entries) > 1,
@@ -1098,6 +1191,15 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
             "price": float(exact_cost) if exact_cost is not None else None,
             "price_exact": format(exact_cost, "f") if exact_cost is not None else None,
             "cost_note": "; ".join(cost_details) if cost_details else "Sum of TeslaMate costs for every completed session",
+            "end_percent": end_percent,
+            "end_percent_note": (
+                "TeslaMateApi battery_details.end_battery_level from the chronologically last session; "
+                "the API selects this field directly without COALESCE"
+            ),
+            "end_percent_input_fingerprint": percent_input_fingerprint,
+            "charging_duration_min": charging_duration_min,
+            "charging_duration_note": charging_duration_note,
+            "charging_duration_input_fingerprint": charging_duration_input_fingerprint,
             "multi_day_group": len(entries) > 1 and (len(start_dates) > 1 or len(end_dates) > 1),
             "multi_session_group": len(entries) > 1,
             "sessions": sessions,
@@ -1139,6 +1241,12 @@ def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, An
         values["streets"] = defaults["streets"]
     if candidate.get("charge_type") in {"ac", "dc"}:
         values["charge_info"] = candidate["charge_type"]
+    percent = candidate.get("end_percent")
+    if type(percent) is int and 0 <= percent <= 100:
+        values["percent"] = percent
+    duration = candidate.get("charging_duration_min")
+    if type(duration) is int and duration >= 0:
+        values["charging_duration"] = duration
     return values
 
 
@@ -1169,6 +1277,10 @@ def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
         "charge_type_source": candidate.get("charge_type_source"),
         "charge_type_source_uncertain": candidate.get("charge_type_source_uncertain"),
         "charge_type_input_fingerprint": candidate.get("charge_type_input_fingerprint"),
+        "end_percent": candidate.get("end_percent"),
+        "end_percent_input_fingerprint": candidate.get("end_percent_input_fingerprint"),
+        "charging_duration_min": candidate.get("charging_duration_min"),
+        "charging_duration_input_fingerprint": candidate.get("charging_duration_input_fingerprint"),
         "source_currency": settings.teslamate_cost_currency,
         "destination": {
             "sm_url": settings.sm_url,
@@ -1207,6 +1319,7 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         "charge_energy_used is a TeslaMate-side charging estimate, not a physical meter measurement.",
         "The inspected TeslaMateApi /charges implementation emits charge_energy_used as COALESCE(GREATEST(charge_energy_used, charge_energy_added),0); the raw used source cannot be distinguished in that API response.",
         "TeslaMateApi /charges emits cost as COALESCE(cost,0); a zero cost is ambiguous between a free charge and a missing cost, so it is never treated as a verified zero.",
+        "Spritmonitor percent uses TeslaMateApi battery_details.end_battery_level from the chronologically last session; duration is the sum of non-overlapping TeslaMate elapsed sample durations and is not verified active charger-on time.",
     ]
     currency_configured = (settings.sm_currency_id is not None and settings.sm_currency_id >= 0
                            and bool(settings.teslamate_cost_currency))
@@ -1424,6 +1537,19 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
             "aggregation": "sum only if every session in the rounded-odometer group has a finite positive charge_energy_used",
             "invalid_group_quantity": None,
             "multi_session_groups": "review_required; potential overlap/double counting cannot be ruled out",
+        },
+        "percent_contract": {
+            "source_field": "battery_details.end_battery_level",
+            "selection": "chronologically last session in the rounded-odometer group",
+            "valid_range": "integer 0..100; zero is retained because TeslaMateApi selects the field directly without COALESCE",
+            "invalid_value": None,
+        },
+        "charging_duration_contract": {
+            "source_field": "duration_min",
+            "aggregation": "sum only when every session has a valid duration and explicit timezone-aware non-overlapping timestamps",
+            "source_description": "TeslaMate elapsed first-to-last sample interval; not verified continuous charger-on time",
+            "gaps": "excluded; inter-session idle time is never counted",
+            "invalid_group_duration": None,
         },
         "boundary": boundary,
         "items": groups,

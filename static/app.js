@@ -435,6 +435,43 @@
       && Number.isFinite(Number(quantity));
   }
 
+  function sessionSignalValue(value, unit) {
+    return typeof value === "number" && Number.isFinite(value)
+      ? `${numberLabel(value, 2)}${unit === "%" ? "%" : ` ${unit}`}`
+      : "Unknown · not sent";
+  }
+
+  function appendSessionSignalFields(target, candidate) {
+    [
+      ["Final state of charge (%)", sessionSignalValue(candidate?.end_percent, "%")],
+      ["Estimated session duration (minutes)", sessionSignalValue(candidate?.charging_duration_min, "min")],
+    ].forEach(([label, value]) => {
+      const item = element("div", "dialog-summary-item session-signal-summary-item");
+      item.append(element("span", "", label), element("strong", "", value));
+      target.append(item);
+    });
+  }
+
+  function sessionSignalExplanation() {
+    return "The server sends available previewed values with the entry; this page does not send them. Duration is based on TeslaMate's elapsed sampling time, not necessarily active charge time. Gaps between grouped sessions are excluded.";
+  }
+
+  function renderSessionSignals(candidate) {
+    const panel = element("section", "session-signals");
+    panel.setAttribute("aria-label", "Final state of charge and estimated session duration");
+    const values = element("dl", "session-signals__grid");
+    [
+      ["Final state of charge (%)", sessionSignalValue(candidate?.end_percent, "%")],
+      ["Estimated session duration (minutes)", sessionSignalValue(candidate?.charging_duration_min, "min")],
+    ].forEach(([label, value]) => {
+      const item = element("div", "session-signal");
+      item.append(element("dt", "", label), element("dd", "", value));
+      values.append(item);
+    });
+    panel.append(values, element("p", "session-signals__note", sessionSignalExplanation()));
+    return panel;
+  }
+
   function chargeTypePresentation(candidate) {
     const type = candidate?.charge_type === "ac"
       ? "AC"
@@ -652,6 +689,7 @@
     appendMetric(metrics, "Road types", streetTypesLabel(candidate));
     appendMetric(metrics, "Tyres / trailer", otherAttributeLabel(candidate), "metric--attributes");
     body.append(metrics);
+    body.append(renderSessionSignals(candidate));
     body.append(renderChargeType(candidate));
     body.append(renderCost(candidate, manualCandidate));
 
@@ -1111,6 +1149,8 @@
   function renderManualInputStage(candidate, initialValues = null) {
     const summary = el("dialog-summary");
     summary.replaceChildren();
+    appendSessionSignalFields(summary, candidate);
+    summary.append(element("p", "session-signals__confirmation-note", sessionSignalExplanation()));
 
     const quantityLabel = element("label", "manual-field__label", "Total energy used (kWh)");
     quantityLabel.htmlFor = "manual-quantity";
@@ -1189,6 +1229,8 @@
       item.append(element("span", "", label), element("strong", "manual-confirmed-value", value));
       summary.append(item);
     });
+    appendSessionSignalFields(summary, candidate);
+    summary.append(element("p", "session-signals__confirmation-note", sessionSignalExplanation()));
     summary.append(element("p", "manual-confirmation-note", "These exact numbers will be sent. The energy and price below are not recalculated."));
     appendChargeTypeConfirmationNote(summary, candidate);
     el("dialog-title").textContent = "Confirm these totals?";
@@ -1274,6 +1316,8 @@
       item.append(element("span", "", label), element("strong", "", value));
       summary.append(item);
     });
+    appendSessionSignalFields(summary, candidate);
+    summary.append(element("p", "session-signals__confirmation-note", sessionSignalExplanation()));
     appendChargeTypeConfirmationNote(summary, candidate);
     updateWriteGates();
     confirmDialog.showModal();

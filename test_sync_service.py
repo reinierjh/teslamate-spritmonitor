@@ -50,6 +50,80 @@ def test_groups_same_kilometer_and_sums_kwh(tmp_path):
     assert result[0]["charge_ids"] == ["10", "11"]
 
 
+def test_group_percent_uses_latest_session_and_duration_sums_only_session_intervals():
+    earlier = charge(1, "2026-05-01T09:00:00+02:00", 50000, 8,
+                     end="2026-05-01T10:00:00+02:00")
+    later = charge(2, "2026-05-01T14:00:00+02:00", 50000, 8,
+                   end="2026-05-01T15:30:00+02:00")
+    earlier.update(duration_min=55, battery_details={"end_battery_level": 42})
+    later.update(duration_min=80, battery_details={"end_battery_level": 81})
+
+    group = make_groups([later, earlier], "UTC")[0]
+
+    assert group["end_percent"] == 81
+    assert group["charging_duration_min"] == 135
+    assert "gaps are excluded" in group["charging_duration_note"]
+    assert "not verified continuous charger-on time" in group["charging_duration_note"]
+
+
+@pytest.mark.parametrize("mutate, expected_note", [
+    (lambda first, second: second.update(start_date="2026-05-01T09:30:00+02:00"), "overlap"),
+    (lambda first, second: second.update(duration_min=None), "valid duration_min"),
+    (lambda first, second: second.update(start_date="2026-05-01T09:00:00"), "timezone-aware"),
+])
+def test_group_duration_omitted_for_overlap_unknown_duration_or_naive_time(mutate, expected_note):
+    first = charge(1, "2026-05-01T09:00:00+02:00", 50000, 8,
+                   end="2026-05-01T10:00:00+02:00")
+    second = charge(2, "2026-05-01T11:00:00+02:00", 50000, 8,
+                    end="2026-05-01T12:00:00+02:00")
+    first.update(duration_min=60, battery_details={"end_battery_level": 40})
+    second.update(duration_min=60, battery_details={"end_battery_level": 50})
+    mutate(first, second)
+
+    group = make_groups([first, second], "UTC")[0]
+
+    assert group["charging_duration_min"] is None
+    assert expected_note in group["charging_duration_note"]
+
+
+def test_group_duration_omitted_for_duplicate_charge_samples():
+    first = charge(1, "2026-05-01T09:00:00+02:00", 50000, 8,
+                   end="2026-05-01T10:00:00+02:00")
+    duplicate = charge(1, "2026-05-01T11:00:00+02:00", 50000, 8,
+                       end="2026-05-01T12:00:00+02:00")
+    first["duration_min"] = duplicate["duration_min"] = 60
+
+    group = make_groups([first, duplicate], "UTC")[0]
+
+    assert group["charging_duration_min"] is None
+    assert "duplicate charge IDs" in group["charging_duration_note"]
+
+
+@pytest.mark.parametrize("soc, expected", [(0, 0), (None, None), (101, None), ("80", None)])
+def test_end_percent_validates_raw_api_integer_without_coalescing(soc, expected):
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 8)
+    row["battery_details"] = {"end_battery_level": soc}
+
+    assert make_groups([row], "UTC")[0]["end_percent"] == expected
+
+
+def test_write_values_include_only_valid_percent_and_duration(tmp_path):
+    cfg = settings(tmp_path)
+    candidate = {
+        "date": "2026-05-01", "odometer_km": 50000, "trip_km": 100,
+        "quantity_kwh": 8.0, "price_exact": "10.00", "end_percent": 0,
+        "charging_duration_min": 45,
+    }
+    values = _write_values(candidate, cfg)
+    assert values["percent"] == 0
+    assert values["charging_duration"] == 45
+
+    candidate.update(end_percent=None, charging_duration_min=None)
+    values = _write_values(candidate, cfg)
+    assert "percent" not in values
+    assert "charging_duration" not in values
+
+
 def test_preview_uses_timezone_local_end_date_for_overnight_session(tmp_path):
     cfg = replace(settings(tmp_path), timezone="America/New_York")
     store = StateStore(cfg.database_path)
@@ -256,6 +330,7 @@ def test_manual_values_can_write_uncertain_multisession_group_with_exact_user_va
         "charge_id": "1", "start_date": "2026-05-01T09:00:00+02:00",
         "end_date": "2026-05-01T11:00:00+02:00", "address": "Home",
         "charge_energy_used": 11, "charge_energy_added": 30, "cost": "10.00",
+        "battery_details": None, "duration_min": None,
         "energy_used_uncertain": False, "cost_uncertain": False, "overlap_uncertain": True,
     }
 
@@ -271,6 +346,31 @@ def test_manual_values_can_write_uncertain_multisession_group_with_exact_user_va
     assert "streets" not in sent
     assert result["manual_values"] == {"quantity_kwh": "19.375", "price": "7.25"}
     assert store.write_status(item["candidate_id"])["status"] == "succeeded"
+
+
+def test_manual_group_write_uses_latest_soc_and_safe_sum_duration(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    first = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10,
+                   end="2026-05-01T10:00:00+02:00")
+    second = charge(2, "2026-05-01T12:00:00+02:00", 50000, 11,
+                    end="2026-05-01T13:00:00+02:00")
+    first.update(duration_min=45, battery_details={"end_battery_level": 40})
+    second.update(duration_min=50, battery_details={"end_battery_level": 72})
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([second, first]), sm)
+
+    item = sync.preview()["items"][0]
+    assert item["end_percent"] == 72
+    assert item["charging_duration_min"] == 95
+    sync.write(item["candidate_id"], item["write_fingerprint"], True, {
+        "quantity_kwh": 21, "price": 10, "confirmed": True,
+    })
+
+    assert sm.writes[0]["percent"] == 72
+    assert sm.writes[0]["charging_duration"] == 95
 
 
 def test_manual_values_accept_explicit_zero_cost_and_incomplete_energy(tmp_path):
@@ -1051,6 +1151,29 @@ def test_write_fingerprint_binds_each_exact_used_energy_even_when_total_is_uncha
     assert sm.writes == []
 
 
+@pytest.mark.parametrize("changed_field", ["end_battery_level", "duration_min"])
+def test_write_fingerprint_rejects_stale_soc_or_duration_source(tmp_path, changed_field):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(1, "2026-05-01T09:00:00+02:00", 50000, 10,
+                 end="2026-05-01T10:00:00+02:00")
+    row.update(duration_min=60, battery_details={"end_battery_level": 65})
+    tm = FakeTeslaMate([row])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+
+    if changed_field == "end_battery_level":
+        row["battery_details"][changed_field] = 66
+    else:
+        row[changed_field] = 59
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes == []
+
+
 def test_write_requires_client_supplied_preview_fingerprint(tmp_path):
     cfg = settings(tmp_path)
     store = StateStore(cfg.database_path)
@@ -1601,3 +1724,14 @@ def test_teslamate_charge_details_endpoint_validates_response_and_disables_redir
     redirect = RecordingSession(lambda _url, _kwargs: payload, status_code=302)
     with pytest.raises(SyncError, match="HTTP 302 redirect"):
         TeslaMateApi("http://teslamate", 1, redirect).charge_details(12)
+
+
+def test_teslamate_charges_endpoint_rejects_get_errors_and_malformed_payloads():
+    for payload in ({"error": "database unavailable"}, {}, {"data": {"charges": "bad"}}):
+        api = TeslaMateApi("http://teslamate", 1, RecordingSession(lambda _url, _kwargs: payload))
+        with pytest.raises(SyncError):
+            api.charges()
+
+    failed_get = RecordingSession(lambda _url, _kwargs: {}, status_code=503)
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        TeslaMateApi("http://teslamate", 1, failed_get).charges()
