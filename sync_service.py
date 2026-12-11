@@ -2305,6 +2305,14 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
             "invalid_group_power": None,
             "limitation": "highest observed sample; true peak or charger rating may differ; this is not an official TeslaMate metric",
         },
+        "charge_type_contract": {
+            "source_fields": ["charge_details[].charger_details.charger_power",
+                              "charge_details[].fast_charger_info.fast_charger_present"],
+            "method": "infer only from samples with strictly valid positive charger_power; every active sample must have the same strict boolean fast_charger_present value",
+            "zero_power_policy": "zero and null power samples are ignored because upstream coalescing makes them unreliable as physical off-state evidence",
+            "group_policy": "every session must have at least one active sample and agree on the same AC/DC type; otherwise unknown",
+            "limitation": "an uncertain inference from positive-power samples, not an actual measured proof; no fallback to phases or power thresholds",
+        },
         "measurement_source_contract": {
             "configuration": "MEASUREMENT_SOURCE; empty by default, optional vehicle attribution",
             "allowed_values": [None, "vehicle"],
@@ -2369,19 +2377,35 @@ def _charge_type_proposal(tm: TeslaMateReader, group: dict[str, Any], car_id: in
                     session_types.append(None)
                     failure_reasons.append(f"charge {charge_id} has no charge detail samples")
                     continue
-                flags = [sample["fast_charger_info"]["fast_charger_present"] for sample in samples]
-                if any(flag is None for flag in flags) or len(set(flags)) != 1:
+
+                active_samples: list[dict[str, Any]] = []
+                invalid_power = False
+                for sample in samples:
+                    power = sample["charger_details"]["charger_power"]
+                    if power is None or power == 0:
+                        # TeslaMateApi may coalesce unavailable sensor readings to zero.
+                        # Neither zero nor null is evidence that charging was physically off.
+                        continue
+                    if type(power) not in (int, float) or power < 0 or not math.isfinite(power):
+                        invalid_power = True
+                        break
+                    active_samples.append(sample)
+                if invalid_power:
                     session_types.append(None)
-                    failure_reasons.append(f"charge {charge_id} has null or inconsistent fast-charger samples")
+                    failure_reasons.append(f"charge {charge_id} has an invalid charger_power sample")
                     continue
-                has_positive_power = any(
-                    sample["charger_details"]["charger_power"] is not None
-                    and sample["charger_details"]["charger_power"] > 0
-                    for sample in samples
-                )
-                if not has_positive_power:
+                if not active_samples:
                     session_types.append(None)
                     failure_reasons.append(f"charge {charge_id} has no positive charger_power sample")
+                    continue
+
+                flags = [sample["fast_charger_info"]["fast_charger_present"]
+                         for sample in active_samples]
+                if any(type(flag) is not bool for flag in flags) or len(set(flags)) != 1:
+                    session_types.append(None)
+                    failure_reasons.append(
+                        f"charge {charge_id} has null or inconsistent fast-charger samples at positive power"
+                    )
                     continue
                 session_types.append("dc" if flags[0] is True else "ac")
             except Exception as exc:
@@ -2408,8 +2432,9 @@ def _charge_type_proposal(tm: TeslaMateReader, group: dict[str, Any], car_id: in
     else:
         charge_type = session_types[0]
         reason = (
-            f"all sessions have strict fast_charger_present={charge_type == 'dc'} samples "
-            "and at least one positive charger_power sample per session; proposal remains uncertain"
+            "Inferred from positive-power samples, zero-power samples ignored; "
+            f"all sessions agree on fast_charger_present={charge_type == 'dc'}. "
+            "This is not actual measured proof; proposal remains uncertain."
         )
     charging_power_kw, charging_power_reason = _charging_power_proposal(group, detail_charges)
     charging_power_input_fingerprint = hashlib.sha256(json.dumps(

@@ -3307,6 +3307,106 @@ def test_charge_type_requires_strict_boolean_and_positive_power(tmp_path, fast, 
     assert tm.detail_calls == ["1"]
 
 
+@pytest.mark.parametrize(("samples", "expected"), [
+    ([(True, 120), (False, 0), (None, None)], "dc"),
+    ([(False, 11), (True, 0), (None, None)], "ac"),
+])
+def test_charge_type_uses_only_positive_power_samples_and_reports_limitation(tmp_path, samples, expected):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMateWithDetails(
+        [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)],
+        {"1": charge_detail(1, samples=samples)},
+    )
+
+    item = Synchronizer(
+        cfg, store, tm, FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}]),
+    ).preview()["items"][0]
+
+    assert item["charge_type"] == expected
+    assert "inferred from positive-power samples" in item["charge_type_reason"].lower()
+    assert "zero-power samples ignored" in item["charge_type_reason"]
+    assert "not actual measured proof" in item["charge_type_reason"]
+    assert item["charge_type_source_uncertain"] is True
+    assert tm.detail_calls == ["1"]
+
+
+@pytest.mark.parametrize(("samples", "expected_reason"), [
+    ([(True, 11), (False, 12), (True, 0)], "inconsistent"),
+    ([(True, 0), (False, None)], "no positive charger_power"),
+    ([(None, 11), (False, 0)], "null or inconsistent"),
+])
+def test_charge_type_requires_consistent_boolean_evidence_during_active_samples(
+        tmp_path, samples, expected_reason):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMateWithDetails(
+        [charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)],
+        {"1": charge_detail(1, samples=samples)},
+    )
+
+    item = Synchronizer(
+        cfg, store, tm, FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}]),
+    ).preview()["items"][0]
+
+    assert item["charge_type"] is None
+    assert expected_reason in item["charge_type_reason"]
+
+
+@pytest.mark.parametrize(("second_fast", "expected"), [(True, "dc"), (False, None)])
+def test_charge_type_group_requires_every_session_to_agree(tmp_path, second_fast, expected):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    rows = [
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+        charge(2, "2026-05-01T10:00:00+02:00", 50000, 10),
+    ]
+    tm = FakeTeslaMateWithDetails(rows, {
+        "1": charge_detail(1, samples=[(True, 120), (False, 0)]),
+        "2": charge_detail(2, samples=[(second_fast, 80), (not second_fast, None)]),
+    })
+
+    item = Synchronizer(
+        cfg, store, tm, FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}]),
+    ).preview()["items"][0]
+
+    assert item["charge_type"] == expected
+    if expected is None:
+        assert "mixed" in item["charge_type_reason"]
+    else:
+        assert "all sessions agree" in item["charge_type_reason"]
+    assert tm.detail_calls == ["1", "2"]
+
+
+def test_changed_charge_type_sample_evidence_stales_preview_fingerprint(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    row = charge(809, "2026-05-01T09:00:00+02:00", 50000, 10)
+    detail = charge_detail(809, samples=[(True, 120), (False, 0), (None, None)])
+    tm = FakeTeslaMateWithDetails([row], {"809": detail})
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    confirmed = sync.preview()["items"][0]
+    assert confirmed["charge_type"] == "dc"
+
+    detail["data"]["charge"]["charge_details"][0]["fast_charger_info"]["fast_charger_present"] = False
+    changed = sync.preview()["items"][0]
+    assert changed["charge_type"] == "ac"
+    assert changed["charge_type_input_fingerprint"] != confirmed["charge_type_input_fingerprint"]
+    assert changed["write_fingerprint"] != confirmed["write_fingerprint"]
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(confirmed["candidate_id"], confirmed["write_fingerprint"], True)
+    assert sm.writes == []
+
+
 def test_charging_power_uses_highest_observed_sample_and_is_written_once(tmp_path):
     cfg = settings(tmp_path)
     store = StateStore(cfg.database_path)
