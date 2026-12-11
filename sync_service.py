@@ -176,8 +176,8 @@ class Settings:
             raise SyncError("SYNC_API_TOKEN must be at least 32 characters")
 
 
-def _configured_spritmonitor_defaults(driving_style: str, streets: str) -> dict[str, str]:
-    """Validate optional per-installation defaults and return exact API enum values."""
+def _configured_spritmonitor_defaults(driving_style: str, streets: str) -> dict[str, Any]:
+    """Validate defaults and describe their API representation for preview/write."""
     if not isinstance(driving_style, str) or driving_style not in {"", "slow", "normal", "fast"}:
         raise SyncError("DEFAULT_DRIVING_STYLE must be empty or one of: slow, normal, fast")
     if not isinstance(streets, str):
@@ -186,9 +186,11 @@ def _configured_spritmonitor_defaults(driving_style: str, streets: str) -> dict[
     allowed_streets = {"city", "autobahn", "land"}
     if any(not value or value not in allowed_streets for value in tokens) or len(set(tokens)) != len(tokens):
         raise SyncError("DEFAULT_STREETS must contain unique values from: city, autobahn, land")
-    result: dict[str, str] = {}
+    result: dict[str, Any] = {}
     if driving_style:
-        result["drivingstyle"] = driving_style
+        # Spritmonitor encodes driving style as one of the comma-separated
+        # attributes; there is no standalone drivingstyle request parameter.
+        result["attributes"] = [driving_style]
     if tokens:
         result["streets"] = ",".join(tokens)
     return result
@@ -1045,6 +1047,17 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
 
 
 def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, Any]:
+    defaults = _configured_spritmonitor_defaults(
+        settings.default_driving_style, settings.default_streets,
+    )
+    attributes = candidate.get("attributes", [])
+    if isinstance(attributes, str):
+        attributes = [value for value in attributes.split(",") if value]
+    else:
+        attributes = list(attributes)
+    for value in defaults.get("attributes", []):
+        if value not in attributes:
+            attributes.append(value)
     values = {
         "tank_id": settings.sm_tank_id,
         "date": datetime.strptime(candidate["date"], "%Y-%m-%d").strftime("%d.%m.%Y"),
@@ -1054,14 +1067,13 @@ def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, An
         "quantity": candidate["quantity_kwh"],
         "quantityunitid": 5,
         "fuelsortid": settings.sm_fuelsort_id,
-        "attributes": ",".join(candidate["attributes"]),
+        "attributes": ",".join(attributes),
         "price": candidate["price_exact"],
         "pricetype": 0,
         "currencyid": settings.sm_currency_id,
     }
-    values.update(_configured_spritmonitor_defaults(
-        settings.default_driving_style, settings.default_streets,
-    ))
+    if "streets" in defaults:
+        values["streets"] = defaults["streets"]
     return values
 
 

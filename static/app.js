@@ -275,11 +275,13 @@
   }
 
   function drivingStyleLabel(candidate) {
-    const attributes = Array.isArray(candidate?.attributes) ? candidate.attributes : [];
-    const styles = [...new Set(attributes
-      .filter((attribute) => typeof attribute === "string" && Object.prototype.hasOwnProperty.call(drivingStyleNames, attribute.toLowerCase()))
-      .map((attribute) => drivingStyleNames[attribute.toLowerCase()]))];
-    return styles.length ? styles.join(" · ") : "Not set";
+    const value = candidate?.write_defaults?.drivingstyle;
+    if (value === null || value === undefined || (typeof value === "string" && !value.trim())) return "Not set";
+    if (typeof value !== "string") return "Unavailable";
+    const code = value.trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(drivingStyleNames, code)
+      ? drivingStyleNames[code]
+      : `Unrecognised (${value.trim()})`;
   }
 
   function otherAttributeLabel(candidate) {
@@ -289,13 +291,14 @@
     );
     return otherAttributes.length
       ? otherAttributes.map((attribute) => attribute === "trailer" ? "Trailer" : (tireNames[attribute] || attribute)).join(" · ")
-      : "—";
+      : "Not set";
   }
 
   function streetTypesLabel(candidate) {
-    if (candidate?.streets === null || candidate?.streets === undefined || candidate.streets === "") return "Not set";
-    if (typeof candidate.streets !== "string") return "Unavailable";
-    const streets = [...new Set(candidate.streets.split(",").map((street) => street.trim()).filter(Boolean))];
+    const value = candidate?.write_defaults?.streets;
+    if (value === null || value === undefined || (typeof value === "string" && !value.trim())) return "Not set";
+    if (typeof value !== "string") return "Unavailable";
+    const streets = [...new Set(value.split(",").map((street) => street.trim()).filter(Boolean))];
     if (!streets.length) return "Not set";
     return streets.map((street) => {
       const key = street.toLowerCase();
@@ -594,7 +597,7 @@
     appendMetric(metrics, manualCandidate ? "Suggested energy" : "Energy used (est.)", hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : manualCandidate ? "No suggestion" : "—");
     appendMetric(metrics, "Driving style", drivingStyleLabel(candidate));
     appendMetric(metrics, "Road types", streetTypesLabel(candidate));
-    appendMetric(metrics, "Details", otherAttributeLabel(candidate), "metric--attributes");
+    appendMetric(metrics, "Tyres / trailer", otherAttributeLabel(candidate), "metric--attributes");
     body.append(metrics);
     body.append(renderCost(candidate, manualCandidate));
 
@@ -1124,6 +1127,7 @@
       [manualPriceLabel(candidate), exactManualNumber(values.price)],
       ["Driving style", drivingStyleLabel(candidate)],
       ["Road types", streetTypesLabel(candidate)],
+      ["Tyres / trailer", otherAttributeLabel(candidate)],
     ];
     exact.forEach(([label, value]) => {
       const item = element("div", "dialog-summary-item");
@@ -1206,6 +1210,7 @@
       ["Total charging cost", costPresentation(candidate).value],
       ["Driving style", drivingStyleLabel(candidate)],
       ["Road types", streetTypesLabel(candidate)],
+      ["Tyres / trailer", otherAttributeLabel(candidate)],
     ];
     fields.forEach(([label, value]) => {
       const item = element("div", "dialog-summary-item");

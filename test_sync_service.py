@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from sync_service import (Settings, StateStore, SpritmonitorApi, SyncError, Synchronizer, TeslaMateApi,
                           StrictAllowedHostMiddleware, UnsafeWrite, build_preview, build_reconciliation,
-                          make_groups)
+                          make_groups, _write_values)
 
 
 def settings(tmp_path):
@@ -236,7 +236,7 @@ def test_multi_session_groups_are_review_only_and_warn_of_possible_overlap(tmp_p
 
 
 def test_manual_values_can_write_uncertain_multisession_group_with_exact_user_values(tmp_path):
-    cfg = settings(tmp_path)
+    cfg = replace(settings(tmp_path), default_driving_style="normal")
     store = StateStore(cfg.database_path)
     store.set_tire(date(2026, 1, 1), "allyeartires")
     store.set_trailer_day(date(2026, 5, 1), False)
@@ -266,6 +266,9 @@ def test_manual_values_can_write_uncertain_multisession_group_with_exact_user_va
     sent = sm.writes[0]
     assert sent["quantity"] == "19.375"
     assert sent["price"] == "7.25"
+    assert sent["attributes"] == "allyeartires,normal"
+    assert "drivingstyle" not in sent
+    assert "streets" not in sent
     assert result["manual_values"] == {"quantity_kwh": "19.375", "price": "7.25"}
     assert store.write_status(item["candidate_id"])["status"] == "succeeded"
 
@@ -539,9 +542,9 @@ def test_preview_cost_is_sent_as_total_price_with_explicit_currency_and_kwh_fiel
 
 
 def test_optional_new_entry_driving_and_streets_defaults_are_previewed_and_sent(tmp_path):
-    cfg = replace(settings(tmp_path), default_driving_style="slow", default_streets="autobahn,city")
+    cfg = replace(settings(tmp_path), default_driving_style="normal", default_streets="autobahn,city")
     store = StateStore(cfg.database_path)
-    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_tire(date(2026, 1, 1), "summertires")
     store.set_trailer_day(date(2026, 5, 1), False)
     sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
     sync = Synchronizer(cfg, store, FakeTeslaMate([
@@ -550,13 +553,29 @@ def test_optional_new_entry_driving_and_streets_defaults_are_previewed_and_sent(
 
     preview = sync.preview()
     item = preview["items"][0]
-    assert preview["write_defaults"] == {"drivingstyle": "slow", "streets": "autobahn,city"}
+    assert preview["write_defaults"] == {"attributes": ["normal"], "streets": "autobahn,city"}
     assert item["write_defaults"] == preview["write_defaults"]
 
     sync.write(item["candidate_id"], item["write_fingerprint"], True)
 
-    assert sm.writes[0]["drivingstyle"] == "slow"
+    assert sm.writes[0]["attributes"] == "summertires,normal"
+    assert "drivingstyle" not in sm.writes[0]
     assert sm.writes[0]["streets"] == "autobahn,city"
+
+
+def test_write_defaults_preserve_other_attribute_groups(tmp_path):
+    cfg = replace(settings(tmp_path), default_driving_style="normal", default_streets="city")
+    candidate = {
+        "date": "2026-05-01", "odometer_km": 50000, "trip_km": 100,
+        "attributes": ["summertires", "trailer", "customgroup"],
+        "quantity_kwh": 12.5, "price_exact": "4.25",
+    }
+
+    values = _write_values(candidate, cfg)
+
+    assert values["attributes"] == "summertires,trailer,customgroup,normal"
+    assert values["streets"] == "city"
+    assert "drivingstyle" not in values
 
 
 def test_changed_optional_defaults_invalidate_old_preview_fingerprint(tmp_path):
