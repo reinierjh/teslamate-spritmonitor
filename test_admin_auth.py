@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from sync_service import StateStore
+from update_service import UpdateConflict, UpdateOutcomeUncertain
 
 
 @pytest.fixture
@@ -13,14 +14,14 @@ def admin_client(tmp_path, monkeypatch):
     monkeypatch.setenv("SYNC_API_TOKEN", token)
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "sync.sqlite3"))
     module = importlib.import_module("app")
-    original_settings, original_store = module.settings, module.store
+    original_settings, original_store, original_updates = module.settings, module.store, module.updates
     module.settings = replace(module.settings, sync_api_token=token, include_charge_position=False)
     module.store = StateStore(str(tmp_path / "sync.sqlite3"))
     try:
         with TestClient(module.app, base_url="http://localhost") as client:
             yield client, module, token
     finally:
-        module.settings, module.store = original_settings, original_store
+        module.settings, module.store, module.updates = original_settings, original_store, original_updates
 
 
 def test_mutation_route_accepts_sync_api_token_header(admin_client):
@@ -44,6 +45,73 @@ def test_sensitive_api_responses_are_not_cacheable(admin_client):
         assert "no-store" in response.headers["cache-control"]
         assert "Authorization" in response.headers["vary"]
         assert "X-Sync-API-Token" in response.headers["vary"]
+
+
+def test_uncertain_update_outcome_returns_502(admin_client):
+    from update_service import UpdateOutcomeUncertain
+
+    client, module, token = admin_client
+
+    class UncertainUpdater:
+        def confirm(self, plan_id, fingerprint, *, confirm, risk_ack):
+            raise UpdateOutcomeUncertain("Outcome uncertain; do not retry")
+
+    module.updates = UncertainUpdater()
+    response = client.post(
+        "/api/v1/updates/confirm",
+        headers={"X-Sync-API-Token": token},
+        json={"plan_id": "a" * 32, "fingerprint": "b" * 64, "confirm": True, "risk_ack": True},
+    )
+    assert response.status_code == 502
+
+
+def test_update_routes_are_admin_only_no_store_and_reject_unassigned_confirm_values(admin_client):
+    client, module, token = admin_client
+    preview_body = {"fueling_id": 123, "price": "27.50"}
+    confirm_body = {"plan_id": "a" * 32, "fingerprint": "b" * 64,
+                    "confirm": True, "risk_ack": True}
+    for path, body in (("/api/v1/updates/preview", preview_body),
+                       ("/api/v1/updates/confirm", confirm_body)):
+        response = client.post(path, json=body)
+        assert response.status_code == 401
+        assert "no-store" in response.headers["cache-control"]
+
+    class FakeUpdater:
+        def preview(self, fueling_id, price):
+            assert (fueling_id, price) == (123, "27.50")
+            return {"ok": True}
+
+        def confirm(self, plan_id, fingerprint, *, confirm, risk_ack):
+            assert (plan_id, fingerprint, confirm, risk_ack) == ("a" * 32, "b" * 64, True, True)
+            return {"confirmed": True}
+
+    module.updates = FakeUpdater()
+    response = client.post("/api/v1/updates/preview", headers={"X-Sync-API-Token": token}, json=preview_body)
+    assert response.status_code == 200 and response.json() == {"ok": True}
+    response = client.post("/api/v1/updates/confirm", headers={"X-Sync-API-Token": token}, json=confirm_body)
+    assert response.status_code == 200 and response.json() == {"confirmed": True}
+    extra_value = client.post("/api/v1/updates/confirm", headers={"X-Sync-API-Token": token},
+                              json={**confirm_body, "price": "1"})
+    assert extra_value.status_code == 422
+
+    class PrewriteConflict:
+        def confirm(self, *_args, **_kwargs):
+            raise UpdateConflict("stale preview")
+
+    module.updates = PrewriteConflict()
+    stale = client.post("/api/v1/updates/confirm", headers={"X-Sync-API-Token": token}, json=confirm_body)
+    assert stale.status_code == 409
+    assert "no-store" in stale.headers["cache-control"]
+
+    class PostwriteUnknown:
+        def confirm(self, *_args, **_kwargs):
+            raise UpdateOutcomeUncertain("outcome unknown; do not retry")
+
+    module.updates = PostwriteUnknown()
+    unknown = client.post("/api/v1/updates/confirm", headers={"X-Sync-API-Token": token}, json=confirm_body)
+    assert unknown.status_code == 502
+    assert unknown.json()["detail"] == "outcome unknown; do not retry"
+    assert "no-store" in unknown.headers["cache-control"]
 
 
 @pytest.mark.parametrize(

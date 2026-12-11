@@ -137,6 +137,7 @@ class FakeDocument {
   }
   configureInitialElements() {
     const byId = (id) => this.getElementById(id);
+    ["price-update-workspace", "price-update-review"].forEach((id) => { byId(id).hidden = true; });
     byId("token-entry").append(byId("api-token"));
     byId("token-note").append(byId("token-status"));
     const copy = new FakeElement("p", this);
@@ -211,6 +212,43 @@ function candidate(id, signals, manual = false) {
   };
 }
 
+function standardPricePreview(overrides = {}) {
+  return {
+    plan_id: "price-plan-1",
+    fingerprint: "price-fingerprint-1",
+    target: {
+      vehicle_id: 88,
+      tank_id: 7,
+      fueling_id: 441,
+      api_origin: "https://api.spritmonitor.example",
+      api_base_url: "https://api.spritmonitor.example/v1",
+    },
+    record: { fueling_id: 441, date: "2026-11-03", odometer: 45001, old_price: "18.40", new_price: "19.95", currencyid: 1 },
+    before_after: {
+      date: "2026-11-03", odometer: 45001, old_price: "18.40", new_price: "19.95", currencyid: 1,
+      fields: { cost: { before: "18.40", after: "19.95", selected: true, representable: true } },
+    },
+    payload: { price: "19.95", pricetype: 0 },
+    query_parameters: [{ name: "price", value: "19.95" }, { name: "pricetype", value: "0" }],
+    risks: [
+      { code: "update_preservation_undocumented", detail: "Existing fields may not be preserved. <img src=x onerror=alert(1)>" },
+      { code: "hidden_fields_not_reconstructible", detail: "Hidden fields are not covered by backup." },
+    ],
+    backup: {
+      bundle: "spritmonitor-vehicle-88-20261211T103000Z-test",
+      created_at_utc: "2026-12-11T10:30:00+00:00",
+      manifest_sha256: "a".repeat(64),
+      backup_record_fields: ["id", "cost"],
+      backup_record_field_count: 2,
+      privacy_filtering_detected: false,
+      privacy_indicators: [],
+      hidden_fields_can_be_verified: false,
+    },
+    warning: "Price only. Hidden fields may not be reconstructible; update preservation is not guaranteed. Pause external edits.",
+    ...overrides,
+  };
+}
+
 function loadMockedApp(items, {
   proxyManagedAuth = true,
   sensitiveGetsRequireToken = false,
@@ -221,6 +259,12 @@ function loadMockedApp(items, {
   previewBoundary = null,
   reconciliationItems = [],
   reconciliationWarnings = [],
+  // Mirrors UpdateService.preview, including its target, nested backup, and
+  // string-encoded query_parameters rather than just the typed payload.
+  pricePreviewPayload = standardPricePreview(),
+  priceConfirmPayload = { status: "updated" },
+  pricePreviewError = null,
+  priceConfirmError = null,
 } = {}) {
   const source = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
   const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
@@ -240,6 +284,8 @@ function loadMockedApp(items, {
     "/api/v1/tyres": { items: [] },
     "/api/v1/trailer-days": { items: [] },
     "/api/v1/write": writeResult,
+    "/api/v1/updates/preview": pricePreviewPayload,
+    "/api/v1/updates/confirm": priceConfirmPayload,
   };
   const context = {
     document,
@@ -264,6 +310,12 @@ function loadMockedApp(items, {
         headers: Object.fromEntries(headers.entries()),
       });
       assert.equal(Object.hasOwn(responses, url), true, `unexpected API request: ${url}`);
+      if (url === "/api/v1/updates/preview" && pricePreviewError) {
+        return { ok: false, status: pricePreviewError.status, json: async () => ({ detail: pricePreviewError.detail }) };
+      }
+      if (url === "/api/v1/updates/confirm" && priceConfirmError) {
+        return { ok: false, status: priceConfirmError.status, json: async () => ({ detail: priceConfirmError.detail }) };
+      }
       const sensitiveGet = ["/api/v1/preview", "/api/v1/reconciliation", "/api/v1/tyres", "/api/v1/trailer-days"]
         .includes(url);
       if (sensitiveGet && sensitiveGetsRequireToken && !headers.has("X-Sync-API-Token")) {
@@ -278,6 +330,8 @@ function loadMockedApp(items, {
     requests,
     setPreviewItems(nextItems) { responses["/api/v1/preview"] = { items: nextItems }; },
     setPreviewPayload(payload) { responses["/api/v1/preview"] = payload; },
+    setReconciliationPayload(payload) { responses["/api/v1/reconciliation"] = payload; },
+    setPricePreviewPayload(payload) { responses["/api/v1/updates/preview"] = payload; },
   };
 }
 
@@ -1577,7 +1631,7 @@ test("large previews and comparisons render in accessible batches without losing
   assert.match(html, /id="comparison"[^>]*role="tabpanel"[^>]*hidden/);
   assert.match(html, /Possible differences/);
   assert.match(html, /All entries/);
-  assert.match(html, /Compare only · read only/);
+   assert.match(html, /Comparison is read-only by default/);
   assert.ok(mock.requests.every(({ url, method }) => url.startsWith("/api/v1/") && method === "GET"), "all preview and comparison calls are mocked reads; no write occurs");
 });
 
@@ -1601,4 +1655,399 @@ test("refreshing a preview closes confirmation and an old candidate cannot reope
   assert.equal(mock.document.getElementById("confirm-dialog").open, false, "detached stale candidate cannot open a confirmation");
   assert.match(mock.document.getElementById("app-message").textContent, /out of date/i);
   assert.ok(mock.requests.every(({ url, method }) => url.startsWith("/api/v1/") && method === "GET"), "refresh and stale-card checks send no write");
+});
+
+function existingPriceRecord(id = 441, cost = "18.40") {
+  return {
+    status: "matched",
+    spritmonitor: { id, date: "2026-11-03", odometer: 45001, quantity: 23.5, cost, currencyid: 1, attributes: [] },
+    teslamate: { date: "2026-11-03", odometer_km: 45001, quantity_kwh: 23.1, price: 19.95, price_currency: "EUR", charge_ids: [7001] },
+    differences: [{ field: "cost", existing: cost, source: "19.95", interpretation: "Possible difference; not an update recommendation." }],
+    reasons: [],
+  };
+}
+
+async function openPriceCorrection(mock) {
+  const { document } = mock;
+  assert.equal(document.getElementById("price-update-workspace").hidden, true, "the existing-entry tab starts read-only");
+  assert.equal(document.getElementById("price-update-price").value, "", "no suggested amount is prefilled");
+  document.getElementById("existing-entries-tab").click();
+  await tick();
+  await tick();
+  assert.equal(mock.requests.filter(({ url }) => url === "/api/v1/reconciliation").length, 1);
+  document.getElementById("begin-price-update").click();
+  assert.equal(document.getElementById("price-update-workspace").hidden, false, "a user action opens the optional correction controls");
+  const select = document.getElementById("price-update-record");
+  assert.equal(select.disabled, false);
+  assert.match(select.textContent, /ID 441/);
+  assert.doesNotMatch(select.textContent, /45001 km/, "reconciliation odometer unit is not inferred");
+  assert.equal(select.value, "", "the target is never inferred or selected automatically");
+  select.value = "441";
+  select.dispatchEvent({ type: "change" });
+  document.getElementById("price-update-price").value = "19.95";
+  document.getElementById("price-update-price").dispatchEvent({ type: "input" });
+}
+
+async function requestPricePreview(document) {
+  document.getElementById("price-update-form").dispatchEvent({ type: "submit", preventDefault() {} });
+  await tick();
+  await tick();
+}
+
+test("existing price correction previews one exact ID, cancels safely, then requires explicit risk acknowledgement", async () => {
+  const mock = loadMockedApp([], { reconciliationItems: [existingPriceRecord()] });
+  const { document, requests } = mock;
+  await openPriceCorrection(mock);
+
+  await requestPricePreview(document);
+  const previewRequests = requests.filter(({ url, method }) => url === "/api/v1/updates/preview" && method === "POST");
+  assert.equal(previewRequests.length, 1);
+  assert.deepEqual(JSON.parse(previewRequests[0].body), { fueling_id: 441, price: "19.95" });
+  assert.equal(document.getElementById("price-update-review").hidden, false);
+  assert.match(document.getElementById("price-update-record-summary").textContent, /441/);
+  assert.match(document.getElementById("price-update-record-summary").textContent, /18\.40/);
+  assert.match(document.getElementById("price-update-record-summary").textContent, /19\.95/);
+  assert.match(document.getElementById("price-update-record-summary").textContent, /Currency ID/);
+  assert.doesNotMatch(document.getElementById("price-update-record-summary").textContent, /45001 km/);
+  assert.match(document.getElementById("price-update-target-summary").textContent, /Vehicle ID88/);
+  assert.match(document.getElementById("price-update-target-summary").textContent, /Tank ID7/);
+  assert.match(document.getElementById("price-update-target-summary").textContent, /Fueling ID441/);
+  assert.match(document.getElementById("price-update-target-summary").textContent, /https:\/\/api\.spritmonitor\.example\/v1/);
+  assert.doesNotMatch(document.getElementById("price-update-target-summary").textContent, /token/i);
+  assert.match(document.getElementById("price-update-backup-summary").textContent, /spritmonitor-vehicle-88-20261211T103000Z-test/);
+  assert.match(document.getElementById("price-update-backup-summary").textContent, /a{64}/);
+  assert.match(document.getElementById("price-update-query-parameters").textContent, /price19\.95/);
+  assert.match(document.getElementById("price-update-query-parameters").textContent, /pricetype0/);
+  assert.match(document.getElementById("price-update-before-after").textContent, /Stored price.*18\.40.*Corrected price.*19\.95/);
+  assert.match(document.getElementById("price-update-risks").textContent, /Existing fields may not be preserved/);
+  assert.match(document.getElementById("price-update-risks").textContent, /<img src=x onerror=alert\(1\)>/);
+  assert.equal(document.getElementById("price-update-risks").querySelector("img"), null, "server risks remain plain text");
+  assert.equal(document.getElementById("price-update-backup-time").textContent, "2026-12-11T10:30:00+00:00");
+  assert.match(document.getElementById("price-update-server-warning").textContent, /Pause external edits/);
+  assert.match(document.getElementById("price-update-status").textContent, /No change has been made/);
+  assert.equal(document.getElementById("confirm-price-update").disabled, true, "acknowledgement starts unchecked");
+  assert.equal(document.getElementById("price-update-risk-ack").disabled, true, "the full field comparison must be opened before acknowledgement");
+
+  document.getElementById("cancel-price-update").click();
+  assert.equal(document.getElementById("price-update-review").hidden, true);
+  assert.match(document.getElementById("price-update-status").textContent, /Preview cancelled/);
+  assert.equal(requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 0);
+
+  await requestPricePreview(document);
+  const confirmButton = document.getElementById("confirm-price-update");
+  document.getElementById("price-update-raw-details").open = true;
+  document.getElementById("price-update-raw-details").dispatchEvent({ type: "toggle" });
+  assert.equal(document.getElementById("price-update-risk-ack").disabled, false);
+  confirmButton.click();
+  await tick();
+  assert.equal(requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 0, "confirm without risk acknowledgement sends nothing");
+  assert.equal(confirmButton.disabled, true);
+
+  const refreshed = existingPriceRecord(441, "19.95");
+  mock.setReconciliationPayload({ items: [refreshed], warnings: [] });
+  const acknowledgement = document.getElementById("price-update-risk-ack");
+  acknowledgement.checked = true;
+  acknowledgement.dispatchEvent({ type: "change" });
+  assert.equal(confirmButton.disabled, false);
+  confirmButton.click();
+  await tick();
+  await tick();
+
+  const confirmRequests = requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST");
+  assert.equal(confirmRequests.length, 1);
+  assert.deepEqual(JSON.parse(confirmRequests[0].body), {
+    plan_id: "price-plan-1",
+    fingerprint: "price-fingerprint-1",
+    confirm: true,
+    risk_ack: true,
+  }, "confirm contains only the plan, fingerprint and explicit acknowledgements; never an amount");
+  assert.equal(requests.filter(({ url }) => url === "/api/v1/reconciliation").length, 2, "the comparison refreshes after confirmation");
+  assert.match(document.getElementById("price-update-record").textContent, /current cost 19\.95/);
+  assert.match(document.getElementById("price-update-status").textContent, /comparison refreshed.*check the existing entry.*do not submit/i);
+  assert.equal(confirmButton.disabled, true, "the current page is locked after a confirmation attempt");
+  confirmButton.click();
+  await tick();
+  assert.equal(requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 1, "no retry is possible after confirmation");
+  assert.ok(requests.every(({ url }) => url.startsWith("/api/v1/")), "all calls are intercepted by the fake API");
+});
+
+test("stale and missing-backup previews are actionable but cannot be confirmed", async () => {
+  const stale = loadMockedApp([], {
+    reconciliationItems: [existingPriceRecord()],
+    pricePreviewError: { status: 409, detail: "Update preview fingerprint is stale." },
+  });
+  await openPriceCorrection(stale);
+  await requestPricePreview(stale.document);
+  assert.match(stale.document.getElementById("price-update-status").textContent, /out of date.*reload the comparison/i);
+  assert.equal(stale.document.getElementById("price-update-review").hidden, true);
+  assert.equal(stale.requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 0);
+
+  const withoutBackup = loadMockedApp([], {
+    reconciliationItems: [existingPriceRecord()],
+    pricePreviewPayload: {
+      plan_id: "plan-without-backup",
+      fingerprint: "fingerprint-without-backup",
+      record: { fueling_id: 441, date: "2026-11-03", odometer: 45001, old_price: "18.40", new_price: "19.95", currencyid: 1 },
+      before_after: {
+        date: "2026-11-03", odometer: 45001, old_price: "18.40", new_price: "19.95", currencyid: 1, fields: {},
+      },
+      payload: { price: "19.95", pricetype: 0 },
+      risks: [{ code: "hidden_fields_not_reconstructible", detail: "Hidden fields may not be preserved." }],
+      warning: "Preservation is not guaranteed.",
+    },
+  });
+  await openPriceCorrection(withoutBackup);
+  await requestPricePreview(withoutBackup.document);
+  assert.match(withoutBackup.document.getElementById("price-update-status").textContent, /did not verify a backup.*do not confirm.*check backup status/i);
+  assert.equal(withoutBackup.document.getElementById("price-update-review").hidden, true);
+  assert.equal(withoutBackup.requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 0);
+  for (const mock of [stale, withoutBackup]) {
+    assert.ok(mock.requests.every(({ url }) => url.startsWith("/api/v1/")), "tests use fake endpoints only");
+  }
+});
+
+test("missing target or exact query parameters fail closed, while payload may be absent", async () => {
+  for (const missingKey of ["target", "query_parameters"]) {
+    const response = standardPricePreview();
+    delete response[missingKey];
+    const mock = loadMockedApp([], { reconciliationItems: [existingPriceRecord()] });
+    mock.setPricePreviewPayload(response);
+    await openPriceCorrection(mock);
+    await requestPricePreview(mock.document);
+    assert.equal(mock.document.getElementById("price-update-review").hidden, true, `${missingKey} must prevent preview display`);
+    assert.match(mock.document.getElementById("price-update-status").textContent, /missing the destination or exact request values/i);
+    mock.document.getElementById("price-update-risk-ack").checked = true;
+    mock.document.getElementById("confirm-price-update").dispatchEvent({ type: "click" });
+    assert.equal(mock.requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 0);
+    assert.ok(mock.requests.every(({ url }) => url.startsWith("/api/v1/")), "no live calls are made");
+  }
+
+  const payloadOptional = standardPricePreview();
+  delete payloadOptional.payload;
+  const optionalMock = loadMockedApp([], { reconciliationItems: [existingPriceRecord()] });
+  optionalMock.setPricePreviewPayload(payloadOptional);
+  await openPriceCorrection(optionalMock);
+  await requestPricePreview(optionalMock.document);
+  assert.equal(optionalMock.document.getElementById("price-update-review").hidden, false, "complete target/query data works without the optional typed payload");
+  assert.equal(optionalMock.document.getElementById("price-update-payload-section").hidden, true);
+  assert.match(optionalMock.document.getElementById("price-update-query-parameters").textContent, /price19\.95/);
+  assert.ok(optionalMock.requests.every(({ url }) => url.startsWith("/api/v1/")), "optional-payload case uses only fake endpoints");
+});
+
+test("a stale confirmation locks the update and tells the user to check Spritmonitor without retrying", async () => {
+  const mock = loadMockedApp([], {
+    reconciliationItems: [existingPriceRecord()],
+    priceConfirmError: { status: 409, detail: "The selected plan is stale." },
+  });
+  const { document, requests } = mock;
+  await openPriceCorrection(mock);
+  await requestPricePreview(document);
+  document.getElementById("price-update-raw-details").open = true;
+  document.getElementById("price-update-raw-details").dispatchEvent({ type: "toggle" });
+  const acknowledgement = document.getElementById("price-update-risk-ack");
+  acknowledgement.checked = true;
+  acknowledgement.dispatchEvent({ type: "change" });
+  document.getElementById("confirm-price-update").click();
+  await tick();
+  await tick();
+
+  const status = document.getElementById("price-update-status").textContent;
+  assert.match(status, /could not verify whether the price changed/i);
+  assert.match(status, /check the existing entry in Spritmonitor/i);
+  assert.match(status, /do not retry/i);
+  assert.equal(requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 1);
+  assert.equal(requests.filter(({ url }) => url === "/api/v1/reconciliation").length, 2, "comparison refreshes even after a stale confirmation result");
+  document.getElementById("confirm-price-update").click();
+  await tick();
+  assert.equal(requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 1, "uncertain confirmation outcome is locked against retries");
+  assert.ok(requests.every(({ url }) => url.startsWith("/api/v1/")), "no live requests are made");
+});
+
+test("succeeded_unverified reports visible-field readback truthfully and never retries the consumed plan", async () => {
+  const mock = loadMockedApp([], {
+    reconciliationItems: [existingPriceRecord()],
+    priceConfirmPayload: { status: "succeeded_unverified", fueling_id: 441, price: "19.95" },
+  });
+  const { document, requests } = mock;
+  await openPriceCorrection(mock);
+  await requestPricePreview(document);
+  document.getElementById("price-update-raw-details").open = true;
+  document.getElementById("price-update-raw-details").dispatchEvent({ type: "toggle" });
+  const acknowledgement = document.getElementById("price-update-risk-ack");
+  acknowledgement.checked = true;
+  acknowledgement.dispatchEvent({ type: "change" });
+  mock.setReconciliationPayload({ items: [existingPriceRecord(441, "19.95")], warnings: [] });
+  const confirm = document.getElementById("confirm-price-update");
+  confirm.click();
+  await tick();
+  await tick();
+
+  const status = document.getElementById("price-update-status").textContent;
+  assert.match(status, /Visible fields matched after the update/i);
+  assert.match(status, /hidden or unreturned fields could not be verified/i);
+  assert.match(status, /Check Spritmonitor directly/i);
+  assert.match(status, /do not retry this consumed update plan/i);
+  assert.doesNotMatch(status, /could not verify whether the price changed/i, "this backend status is not presented as an unknown outcome");
+  assert.equal(requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 1);
+  confirm.click();
+  await tick();
+  assert.equal(requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 1, "the consumed plan cannot be retried");
+  assert.ok(requests.every(({ url }) => url.startsWith("/api/v1/")), "test uses only fake API routes");
+});
+
+test("full raw review keeps every source field, exact payload value and risk field without truncation", async () => {
+  const fields = {};
+  const payload = { price: "19.95", pricetype: 0, null_query: null, empty_query: "" };
+  const terminalValue = `END-OF-RESPONSE-${"z".repeat(300)}`;
+  for (let index = 0; index < 48; index += 1) {
+    const key = `source-field-${String(index).padStart(2, "0")}`;
+    const value = index === 47 ? terminalValue : `query-value-${index}`;
+    fields[key] = { before: `before-${index}`, after: value, selected: index === 0, representable: true };
+    payload[key] = value;
+  }
+  fields.null_source = { before: "old-null", after: null, selected: false, representable: true };
+  payload.null_source = null;
+  fields.empty_source = { before: "old-empty", after: "", selected: false, representable: true };
+  payload.empty_source = "";
+  fields.omitted_source = { before: "visible-before", after: null, selected: false, representable: false };
+  const queryParameters = Object.keys(payload).sort().map((name) => {
+    const value = payload[name];
+    const encoded = value === null ? "None" : typeof value === "boolean" ? (value ? "True" : "False") : String(value);
+    return { name, value: encoded };
+  });
+
+  const largePreview = {
+    plan_id: "full-plan",
+    fingerprint: "full-fingerprint",
+    target: standardPricePreview().target,
+    record: { fueling_id: 441, date: "2026-11-03", odometer: 45001, old_price: "18.40", new_price: "19.95", currencyid: 1 },
+    before_after: {
+      date: "2026-11-03", odometer: 45001, old_price: "18.40", new_price: "19.95", currencyid: 1, fields,
+    },
+    payload,
+    query_parameters: queryParameters,
+    risks: [
+      {
+        code: "backup_omits_visible_fields",
+        detail: "The backup omits some current source values.",
+        fields: ["null_source", "empty_source", "omitted_source", "source-field-47"],
+        extra_context: { note: "No risk metadata is dropped." },
+      },
+      { code: "pause_external_edits", detail: "Pause outside edits.", fields: ["selected_source"] },
+    ],
+    backup: {
+      bundle: "spritmonitor-vehicle-88-large-fixture",
+      created_at_utc: "2026-12-11T10:30:00+00:00",
+      manifest_sha256: "b".repeat(64),
+      backup_record_fields: ["id", "cost"],
+      backup_record_field_count: 2,
+      privacy_filtering_detected: false,
+      privacy_indicators: [],
+      hidden_fields_can_be_verified: false,
+    },
+    warning: "Price only. Hidden fields may not be reconstructible; pause external edits.",
+  };
+  const mock = loadMockedApp([], { reconciliationItems: [existingPriceRecord()] });
+  mock.setPricePreviewPayload(largePreview);
+  await openPriceCorrection(mock);
+  await requestPricePreview(mock.document);
+
+  const { document, requests } = mock;
+  const sourceTable = document.getElementById("price-update-source-fields").querySelector("table");
+  const payloadTable = document.getElementById("price-update-payload-fields").querySelector("table");
+  const queryTable = document.getElementById("price-update-query-parameters").querySelector("table");
+  assert.equal(sourceTable.querySelectorAll(".price-update__source-row").length, 51, "all 48 fields plus null, empty and omitted values render");
+  assert.ok(sourceTable.textContent.includes("source-field-47"));
+  assert.ok(sourceTable.textContent.includes(terminalValue), "long last field is not clipped or truncated in the DOM");
+  assert.ok(payloadTable.textContent.includes(terminalValue));
+  assert.equal(queryTable.querySelectorAll(".price-update__source-row").length, queryParameters.length);
+  const findRow = (table, key) => table.querySelectorAll(".price-update__source-row")
+    .find((row) => row.firstElementChild?.textContent === key);
+  assert.equal(findRow(sourceTable, "null_source").children[2].textContent, "null");
+  assert.equal(findRow(sourceTable, "empty_source").children[2].textContent, '""');
+  assert.match(findRow(sourceTable, "omitted_source").children[2].textContent, /Omitted from request.*after: null/);
+  assert.equal(findRow(payloadTable, "null_query").children[1].textContent, "null");
+  assert.equal(findRow(payloadTable, "empty_query").children[1].textContent, '""');
+  assert.equal(findRow(payloadTable, "omitted_source"), undefined, "a missing payload key stays distinguishable from null and empty values");
+  assert.equal(findRow(queryTable, "null_query").children[1].textContent, "None", "the exact string encoding is shown without reformating");
+  assert.equal(findRow(queryTable, "empty_query").children[1].textContent, "");
+  assert.match(findRow(queryTable, "empty_query").children[2].textContent, /Empty string.*explicitly sent/);
+  assert.equal(findRow(queryTable, "omitted_source"), undefined, "omitted values have no query parameter row");
+  const risks = document.getElementById("price-update-risks");
+  assert.equal(risks.querySelectorAll(".price-update__risk").length, 2);
+  assert.match(risks.textContent, /null_source/);
+  assert.match(risks.textContent, /empty_source/);
+  assert.match(risks.textContent, /omitted_source/);
+  assert.match(risks.textContent, /selected_source/);
+  assert.match(risks.textContent, /No risk metadata is dropped/);
+  assert.equal(document.getElementById("price-update-risk-ack").disabled, true);
+
+  const details = document.getElementById("price-update-raw-details");
+  assert.equal(details.open, false, "the full comparison is offered in a collapsible disclosure");
+  details.open = true;
+  details.dispatchEvent({ type: "toggle" });
+  assert.equal(document.getElementById("price-update-risk-ack").disabled, false, "opening the full comparison enables its acknowledgement");
+  assert.equal(requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 0);
+  assert.ok(requests.every(({ url }) => url.startsWith("/api/v1/")), "large response values use only the fake API");
+});
+
+test("an incomplete full-field contract never creates a confirmable plan or confirmation POST", async () => {
+  const incomplete = {
+    plan_id: "incomplete-plan",
+    fingerprint: "incomplete-fingerprint",
+    target: standardPricePreview().target,
+    record: { fueling_id: 441, date: "2026-11-03", odometer: 45001, old_price: "18.40", new_price: "19.95", currencyid: 1 },
+    before_after: {
+      date: "2026-11-03", odometer: 45001, old_price: "18.40", new_price: "19.95", currencyid: 1,
+      fields: { missing_metadata: { before: "before", after: "after", representable: true } },
+    },
+    payload: { price: "19.95", pricetype: 0 },
+    query_parameters: standardPricePreview().query_parameters,
+    risks: [{ code: "hidden_fields_not_reconstructible", detail: "Review hidden fields.", fields: ["missing_metadata"] }],
+    backup: {
+      bundle: "spritmonitor-vehicle-88-incomplete-fixture",
+      created_at_utc: "2026-12-11T10:30:00+00:00",
+      manifest_sha256: "c".repeat(64),
+      backup_record_fields: ["id", "cost"],
+      backup_record_field_count: 2,
+      privacy_filtering_detected: false,
+      privacy_indicators: [],
+      hidden_fields_can_be_verified: false,
+    },
+    warning: "Price only. Hidden fields may not be reconstructible.",
+  };
+  const mock = loadMockedApp([], { reconciliationItems: [existingPriceRecord()] });
+  mock.setPricePreviewPayload(incomplete);
+  await openPriceCorrection(mock);
+  await requestPricePreview(mock.document);
+  const { document, requests } = mock;
+  assert.equal(document.getElementById("price-update-review").hidden, true);
+  assert.match(document.getElementById("price-update-status").textContent, /preview was incomplete/i);
+  document.getElementById("price-update-risk-ack").checked = true;
+  document.getElementById("price-update-risk-ack").dispatchEvent({ type: "change" });
+  document.getElementById("confirm-price-update").dispatchEvent({ type: "click" });
+  await tick();
+  assert.equal(requests.filter(({ url, method }) => url === "/api/v1/updates/preview" && method === "POST").length, 1);
+  assert.equal(requests.filter(({ url, method }) => url === "/api/v1/updates/confirm" && method === "POST").length, 0, "contract failure never produces a confirmation request");
+  assert.ok(requests.every(({ url }) => url.startsWith("/api/v1/")), "no live network is used");
+});
+
+test("price correction fields are labelled, responsive, and gated behind an explicit admin action", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "styles.css"), "utf8");
+  assert.match(html, /id="price-update-workspace"[^>]*hidden/);
+  assert.match(html, /id="begin-price-update"[^>]*aria-expanded="false"/);
+  assert.match(html, /for="price-update-record"/);
+  assert.match(html, /for="price-update-price"/);
+  assert.match(html, /id="price-update-risk-ack"/);
+  assert.match(html, /id="price-update-raw-details"[^>]*class="price-update__raw"/);
+  assert.match(html, /role="region" aria-label="Full server field comparison and exact update request values" tabindex="0"/);
+  assert.match(html, /I opened and reviewed the full comparison and risks/);
+  assert.match(html, /Existing fields may not be preserved/);
+  assert.match(html, /backup does not cover hidden fields/i);
+  assert.match(html, /Suspend any other Spritmonitor edits/i);
+  assert.match(css, /@media \(max-width: 560px\)[\s\S]*\.price-update__form/);
+  assert.match(css, /\.price-update__raw-scroll\s*\{[^}]*overflow:\s*auto/);
+  assert.match(css, /\.price-update__table code\s*\{[^}]*overflow-wrap:\s*anywhere/);
+  assert.match(css, /\.price-update__actions\s*\{[^}]*flex-direction:\s*column-reverse/);
 });

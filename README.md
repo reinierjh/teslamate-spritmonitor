@@ -2,7 +2,7 @@
 
 An experimental, self-hosted Docker service for comparing TeslaMateApi charging sessions with Spritmonitor. Sessions at the same rounded odometer are grouped. MultiTankcard is not required or included in this version.
 
-**Preview software:** verify results before writing. There is no automatic background import; each eligible entry requires confirmation. Existing Spritmonitor entries are not modified.
+**Preview software:** verify results before writing. There is no automatic background import; each eligible entry requires confirmation. Existing entries can be reviewed for an experimental, individually confirmed total-price update; no deletion is implemented.
 
 The read-only comparison lists existing Spritmonitor entries alongside possible TeslaMate matches and differences. Matching considers local start and end dates; new entries use the latest session end date. A matching date and rounded odometer are not proof of identity; unknown units, overlapping sessions and incomplete data are flagged for review. Tire and trailer history cannot be reconstructed reliably and is not automatically judged incorrect.
 
@@ -18,6 +18,7 @@ The read-only comparison lists existing Spritmonitor entries alongside possible 
 - `MEASUREMENT_SOURCE=vehicle` is an explicit opt-in for automatically sourced energy: TeslaMate's estimate is derived from vehicle data and can include losses, while Spritmonitor describes its vehicle measurement as excluding losses. The default is unset. Manually entered energy is not labelled as vehicle-measured.
 - Location and GPS are separately opt-in and shown before confirmation. GPS requires configured excluded location names, complete consistent coordinates, authentication to read the preview and explicit consent for each write. Name-based exclusion cannot guarantee privacy if a geofence is missing, renamed or misidentified; confirm the coordinates are not private before sending. Spritmonitor visibility can change; check its privacy settings. GPS is disabled by default.
 - The last existing Spritmonitor entry and potential duplicates require manual review. Later changes to a previously written same-odometer group are not automatically applied.
+- An existing-entry price update requires a verified, current vehicle backup and an explicit preview and risk acknowledgement. It attempts to preserve visible fields, but Spritmonitor's update semantics and hidden fields cannot be fully verified. Stop external edits during the operation. An uncertain result is locked and never retried automatically; there is no automatic rollback or deletion. This flow has not yet been tested with a live update.
 - Record only days on which a trailer was used; unreported days default to no trailer. Record tyre types with their effective dates. Historical assumptions must be checked by the user.
 - Optional `DEFAULT_DRIVING_STYLE` and `DEFAULT_STREETS` settings apply to new entries only. Leave them blank if unknown; these defaults are assumptions, not automatically detected driving conditions.
 - An uncertain write is locked against retries. A failed response does not prove that nothing was saved: inspect Spritmonitor before taking further action. For an ID-only response, the service checks a new unique ID and the returned record against the attempted values. If some optional fields cannot be verified, it reports that the entry exists but needs review; mismatches or failed checks remain uncertain. No write is retried automatically. Diagnostics contain only safe response structure metadata, not raw values.
@@ -41,7 +42,7 @@ For example, a Caddy `reverse_proxy` behind authentication on **every route** ca
 
 ## Back up before editing existing entries
 
-The backup tool uses only read requests and copies the local SQLite state with SQLite's backup API. It creates a private bundle under the persistent application volume, with checksums and an integrity report. It cannot export hidden fields or guarantee that every field can be restored. Existing-entry updates are not yet available.
+The backup tool uses only read requests and copies the local SQLite state with SQLite's backup API. It creates a private bundle under the persistent application volume, with checksums and an integrity report. It cannot export hidden fields or guarantee that every field can be restored. The experimental price-update flow verifies the selected backup against the current visible history before proceeding.
 
 Rebuild the application, then run:
 

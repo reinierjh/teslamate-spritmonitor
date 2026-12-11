@@ -10,7 +10,7 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.txt \
     && useradd --uid 10001 --create-home appuser \
     && mkdir -p /data && chown appuser:appuser /data
 
-COPY --chown=appuser:appuser app.py sync_service.py backup_tool.py ./
+COPY --chown=appuser:appuser app.py sync_service.py backup_tool.py update_service.py update_plan.py ./
 COPY --chown=appuser:appuser static/ ./static/
 USER appuser
 EXPOSE 8000

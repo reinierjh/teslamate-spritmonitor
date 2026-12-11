@@ -98,7 +98,7 @@
           <section class="panel reconciliation-panel" id="comparison" role="tabpanel" tabindex="0" aria-labelledby="existing-entries-tab" hidden>
             <div class="panel-heading">
               <div>
-                <p class="eyebrow"><span class="eyebrow__line"></span> Existing entries · read only</p>
+                <p class="eyebrow"><span class="eyebrow__line"></span> Existing entries · compare first</p>
                 <h2 id="comparison-title">Compare records</h2>
               </div>
               <button class="button button--quiet" id="refresh-reconciliation" type="button" aria-label="Load Spritmonitor comparison">
@@ -111,7 +111,86 @@
               <span id="reconciliation-status" role="status" aria-live="polite">Not loaded</span>
               <span class="preview-meta__mode">READ ONLY</span>
             </div>
-            <p class="reconciliation-explainer">Compare only · read only. A possible match is not proof that two records describe the same event. Differences may reflect estimates or source limits; they are not update recommendations. No existing record is changed here.</p>
+            <p class="reconciliation-explainer">Comparison is read-only by default. A possible match is not proof that two records describe the same event. Differences may reflect estimates or source limits; they are not update recommendations. No record changes unless you open the optional admin price correction, choose an exact record ID and confirm it.</p>
+            <section class="price-update" aria-labelledby="price-update-title">
+              <div class="price-update__intro">
+                <div>
+                  <p class="price-update__eyebrow">OPTIONAL · ADMIN ONLY</p>
+                  <h3 id="price-update-title">Correct one stored price</h3>
+                  <p>Change the total price on one existing Spritmonitor entry. No new entries, deletions, batch changes or automatic suggestions.</p>
+                </div>
+                <button class="button button--quiet" id="begin-price-update" type="button" aria-expanded="false" aria-controls="price-update-workspace">Open price correction</button>
+              </div>
+              <div id="price-update-workspace" class="price-update__workspace" hidden>
+                <form id="price-update-form" class="price-update__form">
+                  <label class="field-label" for="price-update-record">Exact existing record ID</label>
+                  <select id="price-update-record" name="fueling_id" required disabled aria-describedby="price-update-target-note">
+                    <option value="">Load the comparison to choose a record</option>
+                  </select>
+                  <p class="price-update__field-note" id="price-update-target-note">Choose the ID shown on the record itself. A possible match is not used to identify a target.</p>
+                  <label class="field-label" for="price-update-price">Correct total price</label>
+                  <div class="price-update__amount-field">
+                    <input id="price-update-price" name="price" type="text" inputmode="decimal" autocomplete="off" placeholder="e.g. 42.50" pattern="(?:0|[1-9][0-9]*)(?:\.[0-9]+)?" aria-describedby="price-update-price-note" required disabled>
+                  </div>
+                  <p class="price-update__field-note" id="price-update-price-note">Enter the total in the entry’s existing currency. Use a full stop for decimals; no suggested amount is pre-filled.</p>
+                  <button class="button button--dark" id="price-update-preview" type="submit" disabled>Review price change</button>
+                </form>
+                <p id="price-update-status" class="price-update__status" role="status" aria-live="polite" aria-atomic="true">Load the comparison, then select the exact stored record to begin.</p>
+                <section id="price-update-review" class="price-update__review" aria-labelledby="price-update-review-title" hidden>
+                  <div class="price-update__review-heading">
+                    <div>
+                      <p class="price-update__eyebrow">SERVER PREVIEW · NO CHANGE YET</p>
+                      <h4 id="price-update-review-title">Review this exact price change</h4>
+                    </div>
+                    <span class="price-update__backup-mark">BACKUP VERIFIED</span>
+                  </div>
+                  <p id="price-update-server-warning" class="price-update__server-warning"></p>
+                  <section class="price-update__destination" aria-labelledby="price-update-destination-title">
+                    <h5 id="price-update-destination-title">Exact destination and target</h5>
+                    <dl id="price-update-target-summary" class="price-update__summary"></dl>
+                  </section>
+                  <dl id="price-update-record-summary" class="price-update__summary"></dl>
+                  <dl id="price-update-backup-summary" class="price-update__backup-summary"></dl>
+                  <div class="price-update__before-after-wrap">
+                    <h5>Price change summary</h5>
+                    <dl id="price-update-before-after" class="price-update__before-after"></dl>
+                  </div>
+                  <details id="price-update-raw-details" class="price-update__raw">
+                    <summary>Full field comparison and exact request values</summary>
+                    <div class="price-update__raw-scroll" role="region" aria-label="Full server field comparison and exact update request values" tabindex="0">
+                      <section class="price-update__raw-section" aria-labelledby="price-update-source-title">
+                        <h5 id="price-update-source-title">Source fields · before and after</h5>
+                        <p>“Omitted” means the server does not represent that field in the update. A literal null or empty string is shown as its own value.</p>
+                        <div id="price-update-source-fields"></div>
+                      </section>
+                      <section class="price-update__raw-section" aria-labelledby="price-update-payload-title">
+                        <h5 id="price-update-payload-title">Exact encoded query parameters</h5>
+                        <p>These parameter names and string values are returned by the server for the destination above. Blank values are explicit empty strings; no value is reformatted here.</p>
+                        <div id="price-update-query-parameters"></div>
+                      </section>
+                      <section id="price-update-payload-section" class="price-update__raw-section" aria-labelledby="price-update-payload-values-title" hidden>
+                        <h5 id="price-update-payload-values-title">Typed payload values · comparison only</h5>
+                        <p>This optional JSON view is not the exact encoded request. It is shown only when every value matches the server’s query-parameter encoding.</p>
+                        <div id="price-update-payload-fields"></div>
+                      </section>
+                    </div>
+                  </details>
+                  <div class="price-update__risks-wrap">
+                    <h5>Risks to review</h5>
+                    <ul id="price-update-risks" class="price-update__risks"></ul>
+                  </div>
+                  <p class="price-update__backup-note">Verified backup created: <time id="price-update-backup-time"></time>. Existing fields may not be preserved. The backup does not cover hidden fields. Suspend any other Spritmonitor edits until this is finished.</p>
+                  <label class="price-update__ack" for="price-update-risk-ack">
+                    <input id="price-update-risk-ack" type="checkbox" disabled>
+                    <span>I opened and reviewed the full comparison and risks, understand hidden fields may not be preserved or backed up, and have suspended other Spritmonitor edits.</span>
+                  </label>
+                  <div class="price-update__actions">
+                    <button class="button button--quiet" id="cancel-price-update" type="button">Cancel preview</button>
+                    <button class="button button--write" id="confirm-price-update" type="button" disabled>Confirm price update</button>
+                  </div>
+                </section>
+              </div>
+            </section>
             <div id="reconciliation-filters" class="reconciliation-filters" role="group" aria-label="Filter existing entries" hidden>
               <button class="reconciliation-filter is-active" id="filter-possible-differences" type="button" aria-pressed="true">
                 <span>Possible differences</span><span class="reconciliation-filter__count" id="possible-difference-count">0</span>
@@ -126,7 +205,7 @@
                 <span>Open this tab to load existing Spritmonitor records when you need a read-only comparison.</span>
               </div>
             </div>
-            <p class="reconciliation-privacy">Privacy note: record IDs, dates, odometer readings and charging details can be sensitive. This view is read-only and does not change either system.</p>
+            <p class="reconciliation-privacy">Privacy note: record IDs, dates, odometer readings and charging details can be sensitive. The comparison stays read-only unless an admin explicitly confirms the optional one-record price correction.</p>
           </section>
           </div>
 

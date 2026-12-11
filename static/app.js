@@ -23,6 +23,13 @@
     positionConsentInput: null,
     localWriteOutcomes: new Map(),
     writing: false,
+    priceCorrectionOpen: false,
+    priceCorrectionPlan: null,
+    priceCorrectionPreviewing: false,
+    priceCorrectionConfirming: false,
+    priceCorrectionLocked: false,
+    priceCorrectionComparisonReady: false,
+    priceCorrectionRawReviewed: false,
   };
   const PAGE_SIZE = 25;
 
@@ -1492,6 +1499,511 @@
     content.setAttribute("aria-busy", "false");
     el("reconciliation-status").textContent = `Updated at ${new Intl.DateTimeFormat(currentLocale(), { hour: "2-digit", minute: "2-digit" }).format(new Date())} · ${numberLabel(items.length)} ${items.length === 1 ? "record" : "records"} returned · ${numberLabel(possibleDifferences.length)} with possible differences`;
     setReconciliationButton("Refresh comparison");
+    updatePriceCorrectionTargets(items);
+  }
+
+  function exactFuelingId(value) {
+    if (typeof value === "number") return Number.isSafeInteger(value) && value > 0 ? value : null;
+    if (typeof value !== "string" || !/^\d+$/.test(value.trim())) return null;
+    const parsed = Number(value.trim());
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+
+  function priceCorrectionRecords(items) {
+    const seen = new Set();
+    return items.flatMap((item) => {
+      const record = item?.spritmonitor && typeof item.spritmonitor === "object" ? item.spritmonitor : null;
+      const id = exactFuelingId(record?.id);
+      if (id === null || seen.has(id)) return [];
+      seen.add(id);
+      return [{ id, record }];
+    });
+  }
+
+  function clearPriceCorrectionReview() {
+    state.priceCorrectionPlan = null;
+    el("price-update-review").hidden = true;
+    el("price-update-target-summary").replaceChildren();
+    el("price-update-record-summary").replaceChildren();
+    el("price-update-backup-summary").replaceChildren();
+    el("price-update-before-after").replaceChildren();
+    el("price-update-source-fields").replaceChildren();
+    el("price-update-query-parameters").replaceChildren();
+    el("price-update-payload-fields").replaceChildren();
+    el("price-update-payload-section").hidden = true;
+    el("price-update-risks").replaceChildren();
+    el("price-update-backup-time").textContent = "";
+    el("price-update-server-warning").textContent = "";
+    el("price-update-raw-details").open = false;
+    state.priceCorrectionRawReviewed = false;
+    el("price-update-risk-ack").checked = false;
+  }
+
+  function priceCorrectionStatus(message, kind = "info") {
+    const status = el("price-update-status");
+    status.textContent = message;
+    status.dataset.kind = kind;
+  }
+
+  function updatePriceCorrectionTargets(items) {
+    const select = el("price-update-record");
+    const previousValue = select.value;
+    const records = priceCorrectionRecords(items);
+    select.replaceChildren();
+    select.append(element("option", "", records.length ? "Choose an exact record ID" : "No record with a valid ID is available"));
+    select.firstElementChild.value = "";
+    records.forEach(({ id, record }) => {
+      const option = element("option", "", `ID ${id} · ${comparisonValue(record.date)} · odometer ${comparisonValue(record.odometer)} · current cost ${comparisonValue(record.cost)}`);
+      option.value = String(id);
+      select.append(option);
+    });
+    // A refreshed comparison is a new basis for any future update. Never keep a
+    // target or preview selected across that boundary.
+    select.value = "";
+    if (previousValue && records.some(({ id }) => String(id) === previousValue)) {
+      priceCorrectionStatus("Comparison refreshed. Select the exact record again and request a new preview.");
+    }
+    if (state.priceCorrectionPlan) clearPriceCorrectionReview();
+    updatePriceCorrectionUi();
+  }
+
+  function updatePriceCorrectionUi() {
+    const begin = el("begin-price-update");
+    const workspace = el("price-update-workspace");
+    const select = el("price-update-record");
+    const price = el("price-update-price");
+    const preview = el("price-update-preview");
+    const busy = state.priceCorrectionPreviewing || state.priceCorrectionConfirming || state.reconciliationLoading;
+    const records = priceCorrectionRecords(Array.isArray(state.reconciliation?.items) ? state.reconciliation.items : []);
+    const hasSelectedRecord = exactFuelingId(select.value) !== null
+      && records.some(({ id }) => String(id) === select.value);
+    const validPrice = /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(price.value.trim());
+
+    begin.setAttribute("aria-expanded", String(state.priceCorrectionOpen));
+    begin.textContent = state.priceCorrectionOpen ? "Close price correction" : "Open price correction";
+    begin.disabled = state.priceCorrectionPreviewing || state.priceCorrectionConfirming;
+    workspace.hidden = !state.priceCorrectionOpen;
+    const comparisonUnavailable = !state.priceCorrectionComparisonReady;
+    select.disabled = state.priceCorrectionLocked || busy || comparisonUnavailable || records.length === 0;
+    price.disabled = state.priceCorrectionLocked || busy || comparisonUnavailable || records.length === 0;
+    preview.disabled = state.priceCorrectionLocked || busy || comparisonUnavailable || !hasSelectedRecord || !validPrice;
+    el("price-update-risk-ack").disabled = !state.priceCorrectionPlan || !state.priceCorrectionRawReviewed
+      || state.priceCorrectionLocked || busy;
+    el("cancel-price-update").disabled = !state.priceCorrectionPlan || state.priceCorrectionConfirming;
+    el("confirm-price-update").disabled = !state.priceCorrectionPlan
+      || state.priceCorrectionLocked
+      || busy
+      || !state.priceCorrectionRawReviewed
+      || !el("price-update-risk-ack").checked;
+  }
+
+  function cancelPriceCorrectionPreview() {
+    if (!state.priceCorrectionPlan || state.priceCorrectionConfirming) return;
+    clearPriceCorrectionReview();
+    priceCorrectionStatus("Preview cancelled. No price change was sent.");
+    updatePriceCorrectionUi();
+  }
+
+  function addPriceCorrectionField(target, label, value) {
+    const row = element("div", "price-update__field");
+    row.append(element("dt", "", label), element("dd", "", value));
+    target.append(row);
+  }
+
+  function exactValueText(value) {
+    if (value === undefined) return "omitted (key absent)";
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? String(value) : serialized;
+  }
+
+  function renderPriceUpdateTable(target, caption, headers, rows) {
+    const table = element("table", "price-update__table");
+    table.append(element("caption", "", caption));
+    const head = element("thead", "");
+    const headRow = element("tr", "");
+    headers.forEach((label) => {
+      const cell = element("th", "", label);
+      cell.setAttribute("scope", "col");
+      headRow.append(cell);
+    });
+    head.append(headRow);
+    const body = element("tbody", "");
+    rows.forEach((values) => {
+      const row = element("tr", "price-update__source-row");
+      values.forEach((value, index) => {
+        if (index === 0) {
+          const cell = element("th", "", value);
+          cell.setAttribute("scope", "row");
+          row.append(cell);
+        } else {
+          const cell = element("td", "");
+          cell.append(element("code", "", value));
+          row.append(cell);
+        }
+      });
+      body.append(row);
+    });
+    table.append(head, body);
+    target.replaceChildren(table);
+  }
+
+  function renderPriceCorrectionRisks(risks) {
+    const target = el("price-update-risks");
+    target.replaceChildren();
+    risks.forEach((risk) => {
+      const item = element("li", "price-update__risk");
+      item.append(element("strong", "price-update__risk-code", risk.code));
+      item.append(element("p", "price-update__risk-detail", risk.detail));
+      if (Array.isArray(risk.fields)) {
+        const fields = element("ul", "price-update__risk-fields");
+        risk.fields.forEach((field) => fields.append(element("li", "", exactValueText(field))));
+        item.append(fields);
+      }
+      const extra = Object.entries(risk).filter(([key]) => !["code", "detail", "fields"].includes(key));
+      if (extra.length) {
+        const details = element("dl", "price-update__risk-extra");
+        extra.forEach(([key, value]) => details.append(
+          element("dt", "", key),
+          element("dd", "", exactValueText(value)),
+        ));
+        item.append(details);
+      }
+      target.append(item);
+    });
+  }
+
+  function validUpdateTarget(target, fuelingId) {
+    if (!target || typeof target !== "object" || Array.isArray(target)) return false;
+    const positiveInteger = (value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+    const origin = target.api_origin;
+    const base = target.api_base_url;
+    return positiveInteger(target.vehicle_id)
+      && positiveInteger(target.tank_id)
+      && target.fueling_id === fuelingId
+      && typeof origin === "string"
+      && /^https:\/\/[^/?#@\s]+$/i.test(origin)
+      && typeof base === "string"
+      && /^https:\/\/[^?#@\s]+$/i.test(base)
+      && (base === origin || base.startsWith(`${origin}/`));
+  }
+
+  function queryParameterValue(value) {
+    if (value === null) return "None";
+    if (typeof value === "string") return value;
+    if (typeof value === "boolean") return value ? "True" : "False";
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+    return null;
+  }
+
+  function queryParametersMatchPayload(parameters, payload) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+    const payloadEntries = Object.entries(payload);
+    if (payloadEntries.length !== parameters.length) return false;
+    const seen = new Set();
+    return parameters.every(({ name, value }) => {
+      if (seen.has(name) || !Object.prototype.hasOwnProperty.call(payload, name)) return false;
+      seen.add(name);
+      return queryParameterValue(payload[name]) === value;
+    });
+  }
+
+  function validQueryParameters(parameters) {
+    if (!Array.isArray(parameters) || !parameters.length) return false;
+    const seen = new Set();
+    return parameters.every((parameter) => {
+      if (!parameter || typeof parameter !== "object" || Array.isArray(parameter)
+        || typeof parameter.name !== "string" || !parameter.name.trim()
+        || typeof parameter.value !== "string" || seen.has(parameter.name)) return false;
+      seen.add(parameter.name);
+      return true;
+    });
+  }
+
+  function renderPriceCorrectionPlan(result, fuelingId) {
+    const record = result.record;
+    const target = el("price-update-target-summary");
+    target.replaceChildren();
+    [
+      ["Vehicle ID", String(result.target.vehicle_id)],
+      ["Tank ID", String(result.target.tank_id)],
+      ["Fueling ID", String(result.target.fueling_id)],
+      ["API origin", result.target.api_origin],
+      ["API base URL", result.target.api_base_url],
+    ].forEach(([label, value]) => addPriceCorrectionField(target, label, value));
+
+    const summary = el("price-update-record-summary");
+    summary.replaceChildren();
+    [
+      ["Selected record ID", String(fuelingId)],
+      ["Date", comparisonValue(record.date)],
+      ["Odometer", comparisonValue(record.odometer)],
+      ["Stored price", comparisonValue(record.old_price)],
+      ["Corrected price", comparisonValue(record.new_price)],
+      ["Currency ID", comparisonValue(record.currencyid)],
+    ].forEach(([label, value]) => addPriceCorrectionField(summary, label, value));
+
+    const backupSummary = el("price-update-backup-summary");
+    backupSummary.replaceChildren();
+    [
+      ["Backup bundle", result.backup.bundle],
+      ["Manifest SHA-256", result.backup.manifest_sha256],
+    ].forEach(([label, value]) => addPriceCorrectionField(backupSummary, label, value));
+
+    const beforeAfter = el("price-update-before-after");
+    beforeAfter.replaceChildren();
+    [
+      ["Date", comparisonValue(result.before_after.date)],
+      ["Odometer", comparisonValue(result.before_after.odometer)],
+      ["Stored price", comparisonValue(result.before_after.old_price)],
+      ["Corrected price", comparisonValue(result.before_after.new_price)],
+      ["Currency ID", comparisonValue(result.before_after.currencyid)],
+    ].forEach(([label, value]) => addPriceCorrectionField(beforeAfter, label, value));
+
+    const sourceFields = Object.entries(result.before_after.fields).map(([key, change]) => [
+      key,
+      exactValueText(change.before),
+      change.representable === true
+        ? exactValueText(change.after)
+        : `Omitted from request (server after: ${exactValueText(change.after)})`,
+      exactValueText(change.selected),
+      exactValueText(change.representable),
+    ]);
+    renderPriceUpdateTable(
+      el("price-update-source-fields"),
+      "Complete source-field comparison returned by the server",
+      ["Source field", "Before", "After / omitted", "Selected for change", "Representable"],
+      sourceFields,
+    );
+    const queryRows = result.query_parameters.map(({ name, value }) => [
+      name,
+      value,
+      value === "" ? "Empty string · explicitly sent" : "String value · sent",
+    ]);
+    renderPriceUpdateTable(
+      el("price-update-query-parameters"),
+      "Every exact query parameter returned by the server",
+      ["Parameter name", "Exact encoded string", "Presence"],
+      queryRows,
+    );
+    const payloadSection = el("price-update-payload-section");
+    payloadSection.hidden = !Object.prototype.hasOwnProperty.call(result, "payload");
+    if (!payloadSection.hidden) {
+      const payloadRows = Object.entries(result.payload).map(([key, value]) => [key, exactValueText(value)]);
+      renderPriceUpdateTable(
+        el("price-update-payload-fields"),
+        "Typed payload values (not the exact encoded query)",
+        ["Payload key", "JSON value"],
+        payloadRows,
+      );
+    }
+    renderPriceCorrectionRisks(result.risks);
+    el("price-update-backup-time").textContent = result.backup.created_at_utc;
+    el("price-update-server-warning").textContent = result.warning;
+    el("price-update-raw-details").open = false;
+    state.priceCorrectionRawReviewed = false;
+    el("price-update-review").hidden = false;
+    state.priceCorrectionPlan = {
+      plan_id: result.plan_id,
+      fingerprint: result.fingerprint,
+      fueling_id: fuelingId,
+    };
+    el("price-update-risk-ack").checked = false;
+  }
+
+  function priceCorrectionPreviewError(error) {
+    const text = String(error?.message || "");
+    if (text.includes("HTTP 403")) return "This action is limited to admins. No price change was confirmed.";
+    if (text.includes("Enter your API token")) return "Enter your admin API token above to request a preview. No price change was confirmed.";
+    if (text.includes("HTTP 401")) return "Admin authentication is required. Check your API token; no price change was confirmed.";
+    if (/backup/i.test(text)) return "The server did not verify a backup. Do not confirm this change. Check backup status, then reload the comparison.";
+    if (text.includes("HTTP 409")) return "This preview is out of date. Reload the comparison and request a new preview before continuing.";
+    if (/incomplete update preview|selected record changed while the preview|target or exact query_parameters/i.test(text)) {
+      if (/target or exact query_parameters/i.test(text)) {
+        return "The preview is missing the destination or exact request values. No price change can be confirmed; reload the comparison and ask an admin to check the service response.";
+      }
+      return "The server preview was incomplete or no longer matches your selection. No update can be confirmed; refresh the comparison and try again.";
+    }
+    return "A safe preview could not be created. No price change was confirmed. Check the exact record and try again.";
+  }
+
+  function verifiedPriceBackup(backup) {
+    return Boolean(backup && typeof backup === "object" && !Array.isArray(backup)
+      && typeof backup.bundle === "string" && backup.bundle.trim()
+      && typeof backup.created_at_utc === "string" && backup.created_at_utc.trim()
+      && Number.isFinite(Date.parse(backup.created_at_utc))
+      && typeof backup.manifest_sha256 === "string" && /^[0-9a-f]{64}$/i.test(backup.manifest_sha256)
+      && Array.isArray(backup.backup_record_fields)
+      && backup.backup_record_fields.every((field) => typeof field === "string")
+      && Number.isSafeInteger(backup.backup_record_field_count)
+      && backup.backup_record_field_count > 0
+      && backup.backup_record_field_count === backup.backup_record_fields.length
+      && typeof backup.privacy_filtering_detected === "boolean"
+      && Array.isArray(backup.privacy_indicators)
+      && backup.privacy_indicators.every((indicator) => typeof indicator === "string")
+      && backup.hidden_fields_can_be_verified === false);
+  }
+
+  async function previewPriceCorrection(event) {
+    event.preventDefault();
+    if (state.priceCorrectionLocked || state.priceCorrectionPreviewing || state.priceCorrectionConfirming) return;
+    const fuelingId = exactFuelingId(el("price-update-record").value);
+    const records = priceCorrectionRecords(Array.isArray(state.reconciliation?.items) ? state.reconciliation.items : []);
+    const selected = records.find(({ id }) => id === fuelingId);
+    const price = el("price-update-price").value.trim();
+    if (!state.priceCorrectionComparisonReady || !selected || !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(price)) {
+      priceCorrectionStatus("Choose an exact record ID and enter a total price using a full stop for decimals.", "error");
+      return;
+    }
+    clearPriceCorrectionReview();
+    state.priceCorrectionPreviewing = true;
+    priceCorrectionStatus("Checking this exact record and creating a verified backup…");
+    updatePriceCorrectionUi();
+    try {
+      const result = await request("/api/v1/updates/preview", {
+        method: "POST",
+        body: JSON.stringify({ fueling_id: fuelingId, price }),
+      });
+      const backup = result?.backup;
+      const record = result?.record;
+      const requiredRecordValues = ["date", "odometer", "old_price", "new_price", "currencyid"];
+      const backupReady = verifiedPriceBackup(backup);
+      const targetReady = validUpdateTarget(result?.target, fuelingId);
+      const queryParametersReady = validQueryParameters(result?.query_parameters);
+      const recordReady = record && typeof record === "object"
+        && !Array.isArray(record)
+        && exactFuelingId(record.fueling_id) === fuelingId
+        && String(record.new_price) === price
+        && requiredRecordValues.every((key) => record[key] !== null && record[key] !== undefined && record[key] !== "");
+      if (!backupReady) throw new Error("The verified backup metadata is missing or incomplete in the preview response.");
+      if (!targetReady || !queryParametersReady) {
+        throw new Error("The server preview is missing a complete target or exact query_parameters.");
+      }
+      const sourceFieldChangesReady = result?.before_after?.fields
+        && typeof result.before_after.fields === "object"
+        && !Array.isArray(result.before_after.fields)
+        && Object.entries(result.before_after.fields).every(([, change]) => change
+          && typeof change === "object" && !Array.isArray(change)
+          && Object.prototype.hasOwnProperty.call(change, "before")
+          && Object.prototype.hasOwnProperty.call(change, "after")
+          && typeof change.selected === "boolean"
+          && typeof change.representable === "boolean");
+      const beforeAfterReady = result?.before_after && typeof result.before_after === "object"
+        && !Array.isArray(result.before_after)
+        && ["date", "odometer", "old_price", "new_price", "currencyid", "fields"]
+          .every((key) => Object.prototype.hasOwnProperty.call(result.before_after, key))
+        && sourceFieldChangesReady
+        && String(result.before_after.new_price) === price
+        && record && String(record.date) === String(result.before_after.date)
+        && String(record.odometer) === String(result.before_after.odometer)
+        && String(record.old_price) === String(result.before_after.old_price)
+        && String(record.currencyid) === String(result.before_after.currencyid);
+      const payloadPresent = Object.prototype.hasOwnProperty.call(result, "payload");
+      const payloadReady = !payloadPresent || (result.payload && typeof result.payload === "object"
+        && !Array.isArray(result.payload)
+        && result.payload.price === price
+        && result.payload.pricetype === 0);
+      const payloadMatchesQuery = !payloadPresent
+        || (payloadReady && queryParametersMatchPayload(result.query_parameters, result.payload));
+      const risksReady = Array.isArray(result?.risks) && result.risks.length > 0
+        && result.risks.every((risk) => risk && typeof risk === "object" && !Array.isArray(risk)
+          && typeof risk.code === "string" && Boolean(risk.code.trim())
+          && typeof risk.detail === "string" && Boolean(risk.detail.trim())
+          && (!Object.prototype.hasOwnProperty.call(risk, "fields")
+            || (Array.isArray(risk.fields) && risk.fields.every((field) => typeof field === "string"))));
+      const warningReady = typeof result?.warning === "string" && Boolean(result.warning.trim());
+      if (typeof result?.plan_id !== "string" || !result.plan_id
+        || typeof result?.fingerprint !== "string" || !result.fingerprint
+        || !recordReady || !risksReady || !beforeAfterReady || !payloadReady || !payloadMatchesQuery || !warningReady) {
+        throw new Error("The server returned an incomplete update preview.");
+      }
+      // Guard against a refresh or selection change while the request was in flight.
+      if (exactFuelingId(el("price-update-record").value) !== fuelingId
+        || el("price-update-price").value.trim() !== price
+        || !priceCorrectionRecords(Array.isArray(state.reconciliation?.items) ? state.reconciliation.items : []).some(({ id }) => id === fuelingId)) {
+        throw new Error("The selected record changed while the preview was being created.");
+      }
+      renderPriceCorrectionPlan(result, fuelingId);
+      priceCorrectionStatus(`Preview ready for exact record ID ${fuelingId}. No change has been made.`);
+    } catch (error) {
+      clearPriceCorrectionReview();
+      priceCorrectionStatus(priceCorrectionPreviewError(error), "error");
+      if (String(error?.message || "").includes("HTTP 409")) {
+        state.priceCorrectionComparisonReady = false;
+      }
+    } finally {
+      state.priceCorrectionPreviewing = false;
+      updatePriceCorrectionUi();
+    }
+  }
+
+  async function confirmPriceCorrection() {
+    const plan = state.priceCorrectionPlan;
+    if (!plan || state.priceCorrectionLocked || state.priceCorrectionConfirming
+      || !state.priceCorrectionRawReviewed
+      || el("price-update-risk-ack").checked !== true) return;
+
+    // Lock before the request: after any attempted confirmation, an unknown
+    // outcome must never offer a retry from this page.
+    state.priceCorrectionLocked = true;
+    state.priceCorrectionConfirming = true;
+    state.priceCorrectionPlan = null;
+    priceCorrectionStatus("Sending this one-time confirmation… Keep this page open.");
+    updatePriceCorrectionUi();
+    let result = null;
+    let failure = false;
+    try {
+      result = await request("/api/v1/updates/confirm", {
+        method: "POST",
+        body: JSON.stringify({ plan_id: plan.plan_id, fingerprint: plan.fingerprint, confirm: true, risk_ack: true }),
+      });
+    } catch {
+      failure = true;
+    }
+
+    // Refresh the comparison after every confirmation attempt. Even a successful
+    // HTTP response is not a substitute for checking the stored Spritmonitor row.
+    const comparisonRefreshed = await loadReconciliation();
+    state.priceCorrectionConfirming = false;
+    const resultStatus = result?.status === undefined || result?.status === null
+      ? ""
+      : String(result.status).toLowerCase();
+    const returnedUnknown = Boolean(resultStatus)
+      && !["updated", "succeeded", "succeeded_unverified", "success", "confirmed", "ok"].includes(resultStatus);
+    if (failure || returnedUnknown || (!comparisonRefreshed && resultStatus !== "succeeded_unverified")) {
+      priceCorrectionStatus("We could not verify whether the price changed. Check the existing entry in Spritmonitor and do not retry this update.", "error");
+    } else if (resultStatus === "succeeded_unverified") {
+      const refreshNote = comparisonRefreshed ? "" : " The comparison could not be refreshed.";
+      priceCorrectionStatus(`Visible fields matched after the update; hidden or unreturned fields could not be verified.${refreshNote} Check Spritmonitor directly and do not retry this consumed update plan.`, "info");
+    } else {
+      priceCorrectionStatus("Confirmation response received and comparison refreshed. Check the existing entry in Spritmonitor; do not submit this update again.", "success");
+    }
+    el("price-update-review").hidden = true;
+    updatePriceCorrectionUi();
+  }
+
+  function togglePriceCorrection() {
+    state.priceCorrectionOpen = !state.priceCorrectionOpen;
+    if (!state.priceCorrectionOpen && state.priceCorrectionPlan) {
+      cancelPriceCorrectionPreview();
+      priceCorrectionStatus("Preview cancelled. No price change was sent.");
+    }
+    updatePriceCorrectionUi();
+    if (state.priceCorrectionOpen && !state.reconciliation && !state.reconciliationLoading) loadReconciliation();
+  }
+
+  function priceCorrectionInputChanged() {
+    if (state.priceCorrectionPlan && !state.priceCorrectionPreviewing && !state.priceCorrectionConfirming) {
+      clearPriceCorrectionReview();
+      priceCorrectionStatus("The selection changed. Request a new preview before confirming.");
+    }
+    updatePriceCorrectionUi();
+  }
+
+  function priceCorrectionRawDetailsToggled(event) {
+    if (event.currentTarget.open && state.priceCorrectionPlan) {
+      state.priceCorrectionRawReviewed = true;
+    }
+    updatePriceCorrectionUi();
   }
 
   function setReconciliationFilter(filter) {
@@ -1538,8 +2050,14 @@
   }
 
   async function loadReconciliation() {
-    if (state.reconciliationLoading) return;
+    if (state.reconciliationLoading) return false;
     state.reconciliationLoading = true;
+    state.priceCorrectionComparisonReady = false;
+    if (state.priceCorrectionPlan) {
+      clearPriceCorrectionReview();
+      priceCorrectionStatus("Comparison refresh started. Request a fresh preview after it finishes.");
+    }
+    updatePriceCorrectionUi();
     const button = el("refresh-reconciliation");
     const content = el("reconciliation-content");
     const status = el("reconciliation-status");
@@ -1555,16 +2073,21 @@
       loading.firstElementChild.setAttribute("aria-hidden", "true");
     }
 
+    let loaded = false;
     try {
       const payload = await request("/api/v1/reconciliation");
       if (!Array.isArray(payload?.items)) throw new Error("The server returned an invalid comparison response.");
       state.reconciliation = payload;
+      state.priceCorrectionComparisonReady = true;
       renderReconciliation(payload);
+      loaded = true;
     } catch (error) {
       const message = humanApiError(error, "Loading the comparison");
       content.setAttribute("aria-busy", "false");
       if (state.reconciliation) {
         renderReconciliation(state.reconciliation);
+        state.priceCorrectionComparisonReady = false;
+        updatePriceCorrectionUi();
         status.textContent = "Refresh failed · showing the last successful comparison";
         content.prepend(element("div", "notice notice--error", `Could not refresh the comparison. ${message}`));
       } else {
@@ -1574,10 +2097,12 @@
       }
     } finally {
       state.reconciliationLoading = false;
+      updatePriceCorrectionUi();
       button.disabled = false;
       button.classList.remove("is-loading");
       if (state.reconciliation) setReconciliationButton("Refresh comparison");
     }
+    return loaded;
   }
 
   async function loadPreview({ showLoading = false } = {}) {
@@ -2080,6 +2605,14 @@
   el("existing-entries-tab").addEventListener("keydown", handleDashboardTabKeydown);
   el("filter-possible-differences").addEventListener("click", () => setReconciliationFilter("possible"));
   el("filter-all-entries").addEventListener("click", () => setReconciliationFilter("all"));
+  el("begin-price-update").addEventListener("click", togglePriceCorrection);
+  el("price-update-form").addEventListener("submit", previewPriceCorrection);
+  el("price-update-record").addEventListener("change", priceCorrectionInputChanged);
+  el("price-update-price").addEventListener("input", priceCorrectionInputChanged);
+  el("price-update-risk-ack").addEventListener("change", updatePriceCorrectionUi);
+  el("price-update-raw-details").addEventListener("toggle", priceCorrectionRawDetailsToggled);
+  el("cancel-price-update").addEventListener("click", cancelPriceCorrectionPreview);
+  el("confirm-price-update").addEventListener("click", confirmPriceCorrection);
   el("tyres-form").addEventListener("submit", saveTyre);
   el("trailer-form").addEventListener("submit", saveTrailerDay);
   el("confirm-form").addEventListener("submit", writeCandidate);
@@ -2110,6 +2643,7 @@
   });
 
   setReconciliationButton("Load comparison");
+  updatePriceCorrectionUi();
   updateTokenUi();
   const uiConfigReady = loadUiConfig();
   uiConfigReady.then(() => Promise.all([

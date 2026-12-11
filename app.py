@@ -8,15 +8,17 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr
 
 from sync_service import (Settings, StateStore, StrictAllowedHostMiddleware, SyncError,
                           Synchronizer, UnsafeWrite)
+from update_service import UpdateConflict, UpdateOutcomeUncertain, UpdateService
 
 
 settings = Settings.from_env()
 store = StateStore(settings.database_path)
 sync = Synchronizer(settings, store)
+updates = UpdateService(settings, store)
 app = FastAPI(title="TeslaMate-Spritmonitor Sync API", version="1.0.0")
 default_allowed_hosts = ("localhost", "127.0.0.1", "[::1]")
 configured_hosts = os.getenv("SYNC_ALLOWED_HOSTS")
@@ -67,6 +69,20 @@ class WriteInput(BaseModel):
     confirm: bool = False
     manual_values: ManualValuesInput | None = None
     include_position: StrictBool = False
+
+
+class UpdatePreviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fueling_id: StrictInt = Field(gt=0)
+    price: StrictStr = Field(min_length=1, max_length=64)
+
+
+class UpdateConfirmInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    plan_id: StrictStr = Field(pattern=r"^[a-f0-9]{32}$")
+    fingerprint: StrictStr = Field(pattern=r"^[a-f0-9]{64}$")
+    confirm: StrictBool
+    risk_ack: StrictBool
 
 
 def require_admin(
@@ -159,3 +175,30 @@ def write(payload: WriteInput) -> dict:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Write failed or outcome uncertain: {type(exc).__name__}") from exc
+
+
+@app.post("/api/v1/updates/preview", dependencies=[Depends(require_admin)])
+def update_preview(payload: UpdatePreviewInput) -> dict:
+    try:
+        return updates.preview(payload.fueling_id, payload.price)
+    except UpdateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Update preview failed: {type(exc).__name__}") from None
+
+
+@app.post("/api/v1/updates/confirm", dependencies=[Depends(require_admin)])
+def update_confirm(payload: UpdateConfirmInput) -> dict:
+    try:
+        return updates.confirm(payload.plan_id, payload.fingerprint,
+                               confirm=payload.confirm, risk_ack=payload.risk_ack)
+    except UpdateOutcomeUncertain as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+    except UpdateConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except SyncError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Update failed or outcome uncertain: {type(exc).__name__}") from None

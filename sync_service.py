@@ -290,10 +290,12 @@ class TeslaMateReader(Protocol):
 
 class SpritmonitorClient(Protocol):
     def fuelings(self) -> list[dict[str, Any]]: ...
+    def costsnotes(self) -> list[dict[str, Any]]: ...
     def currencies(self) -> list[dict[str, Any]]: ...
     def units(self) -> dict[str, Any]: ...
     def vehicles(self) -> list[dict[str, Any]]: ...
     def add_fueling(self, values: dict[str, Any]) -> Any: ...
+    def update_fueling(self, tank_id: int, fueling_id: int, values: dict[str, Any]) -> Any: ...
 
 
 def _validate_charge_detail_response(payload: Any, car_id: Any, charge_id: Any) -> dict[str, Any]:
@@ -565,23 +567,31 @@ class SpritmonitorApi:
         }
 
     def fuelings(self) -> list[dict[str, Any]]:
-        all_fuelings: list[dict[str, Any]] = []
+        return self._paged_record_list("fuelings")
+
+    def costsnotes(self) -> list[dict[str, Any]]:
+        """Read the vehicle's complete costs/notes list without any mutation route."""
+        return self._paged_record_list("costsnotes")
+
+    def _paged_record_list(self, resource: str) -> list[dict[str, Any]]:
+        all_records: list[dict[str, Any]] = []
         # The official sample defaults to limit=15/offset=0; the API reference documents
         # these two parameters and returns a JSON array ordered newest first.
         offset, limit = 0, 15
         first_page_ids: list[str] | None = None
+        first_page_fingerprint: str | None = None
         seen_ids: set[str] = set()
         while True:
-            url = f"{self.base_url}/vehicle/{self.vehicle_id}/fuelings.json"
+            url = f"{self.base_url}/vehicle/{self.vehicle_id}/{resource}.json"
             response = self.session.get(url, params={"limit": limit, "offset": offset},
                                         headers=self.headers, timeout=(5, 30), allow_redirects=False)
             _raise_for_status_without_redirects(response)
-            # Preserve JSON numeric token precision for exact post-write readback checks.
+            # Preserve numeric tokens for exact backup/source comparisons.
             payload = response.json(parse_float=Decimal)
             if not isinstance(payload, list):
-                raise SyncError("Spritmonitor fuelings response was not an array")
+                raise SyncError(f"Spritmonitor {resource} response was not an array")
             if len(payload) > limit or any(not isinstance(item, dict) for item in payload):
-                raise SyncError("Spritmonitor fuelings response did not match the documented page shape")
+                raise SyncError(f"Spritmonitor {resource} response did not match the documented page shape")
             page_ids = []
             for item in payload:
                 entry_id = item.get("id")
@@ -595,24 +605,27 @@ class SpritmonitorApi:
                 else:
                     token = "id:" + str(entry_id)
                     if token in seen_ids:
-                        raise SyncError("Spritmonitor pagination returned a repeated entry id; refusing an incomplete snapshot")
+                        raise SyncError(f"Spritmonitor pagination returned a repeated entry id; refusing an incomplete {resource} snapshot")
                     seen_ids.add(token)
                 page_ids.append(token)
             if first_page_ids is None:
                 first_page_ids = page_ids
-            all_fuelings.extend(payload)
+                first_page_fingerprint = hashlib.sha256(json.dumps(
+                    payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
+                ).encode("utf-8")).hexdigest()
+            all_records.extend(payload)
             if not payload:
-                if len(all_fuelings) >= MAX_FUELINGS_SCAN:
-                    raise SyncError("Reached the Spritmonitor history scan ceiling; completeness cannot be proven")
+                if len(all_records) >= MAX_FUELINGS_SCAN:
+                    raise SyncError(f"Reached the Spritmonitor {resource} scan ceiling; completeness cannot be proven")
                 # Offset pagination has no snapshot token. Detect additions/removals at the head
-                # while walking pages instead of trusting an inconsistent list.
+                # and changes to visible values while walking pages.
                 first_response = self.session.get(url, params={"limit": limit, "offset": 0},
                                                   headers=self.headers, timeout=(5, 30), allow_redirects=False)
                 _raise_for_status_without_redirects(first_response)
                 first_payload = first_response.json(parse_float=Decimal)
                 if (not isinstance(first_payload, list) or len(first_payload) > limit
                         or any(not isinstance(item, dict) for item in first_payload)):
-                    raise SyncError("Spritmonitor entries changed during pagination; retry preview")
+                    raise SyncError(f"Spritmonitor {resource} changed during pagination; retry update preview")
                 current_head_ids = []
                 for item in first_payload:
                     if item.get("id") is None or item.get("id") == "":
@@ -622,12 +635,15 @@ class SpritmonitorApi:
                     else:
                         token = "id:" + str(item["id"])
                     current_head_ids.append(token)
-                if current_head_ids != first_page_ids:
-                    raise SyncError("Spritmonitor entries changed during pagination; retry preview")
-                return all_fuelings
+                current_fingerprint = hashlib.sha256(json.dumps(
+                    first_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
+                ).encode("utf-8")).hexdigest()
+                if current_head_ids != first_page_ids or current_fingerprint != first_page_fingerprint:
+                    raise SyncError(f"Spritmonitor {resource} changed during pagination; retry update preview")
+                return all_records
             offset += len(payload)
             if offset > MAX_FUELINGS_SCAN:
-                raise SyncError("Spritmonitor has 10,000+ entries; refusing an incomplete duplicate check")
+                raise SyncError(f"Spritmonitor has 10,000+ {resource}; refusing an incomplete snapshot")
 
     def currencies(self) -> list[dict[str, Any]]:
         """Fetch the official currency ID/name mapping; never infer an ID from locale."""
@@ -730,6 +746,33 @@ class SpritmonitorApi:
             raise SpritmonitorWriteOutcome(outcome, diagnostic)
         return SpritmonitorWriteSuccess(diagnostic)
 
+    def update_fueling(self, tank_id: int, fueling_id: int, values: dict[str, Any]) -> Any:
+        """Perform exactly one documented-style GET mutation for an existing record."""
+        if (type(tank_id) is not int or tank_id <= 0 or type(fueling_id) is not int or fueling_id <= 0):
+            raise UnsafeWrite("A verified tank and fueling ID are required for updates")
+        url = f"{self.base_url}/vehicle/{self.vehicle_id}/tank/{tank_id}/fueling/{fueling_id}.json"
+        if not isinstance(values, dict) or any(
+            not isinstance(key, str) or value is None or isinstance(value, bool)
+            or not isinstance(value, (str, int))
+            for key, value in values.items()
+        ):
+            raise UnsafeWrite("Update query values must be explicit non-null strings or integers")
+        # requests encodes ints as decimal text; the preview exposes this same ordered
+        # name/value list. Null is rejected rather than omitted or guessed as empty.
+        params = [(key, str(values[key])) for key in sorted(values)]
+        try:
+            response = self.session.get(url, params=params, headers=self.headers,
+                                        timeout=(5, 30), allow_redirects=False)
+        except Exception:
+            raise SyncError("Spritmonitor update outcome is uncertain") from None
+        status = getattr(response, "status_code", None)
+        if type(status) is not int or not 100 <= status <= 599 or 300 <= status < 400:
+            raise SyncError("Spritmonitor update outcome is uncertain")
+        try:
+            return status, response.json()
+        except Exception:
+            return status, None
+
 
 class StateStore:
     def __init__(self, path: str):
@@ -753,6 +796,31 @@ class StateStore:
                     snapshot_charge_ids TEXT,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+                CREATE TABLE IF NOT EXISTS vehicle_write_locks (
+                    vehicle_id INTEGER PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS update_plans (
+                    plan_id TEXT PRIMARY KEY,
+                    fingerprint TEXT NOT NULL,
+                    signature TEXT NOT NULL,
+                    plan_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'ready',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS update_secret (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    secret BLOB NOT NULL
+                );
+                INSERT OR IGNORE INTO update_secret(id, secret) VALUES (1, randomblob(32));
+                CREATE TABLE IF NOT EXISTS update_attempts (
+                    plan_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
             """)
             trailer_columns = {row["name"] for row in db.execute("PRAGMA table_info(trailer_days)")}
             if "has_trailer" not in trailer_columns:
@@ -763,6 +831,12 @@ class StateStore:
                 db.execute("ALTER TABLE writes ADD COLUMN snapshot_quantity REAL")
             if "snapshot_charge_ids" not in write_columns:
                 db.execute("ALTER TABLE writes ADD COLUMN snapshot_charge_ids TEXT")
+        # Plans persist the source record for exact confirmation; keep database
+        # contents private even when SQLite's process umask is permissive.
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            raise SyncError("The SQLite state database must be private") from exc
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=10)
@@ -824,6 +898,81 @@ class StateStore:
         with self._connect() as db:
             db.execute("UPDATE writes SET status=?, detail=?, updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
                        (status, detail[:1000], candidate_id))
+            if status in {"succeeded", "rejected", "released", "saved_unverified_details", "saved_with_mismatched_details"}:
+                db.execute("DELETE FROM vehicle_write_locks WHERE owner=?", (candidate_id,))
+            else:
+                db.execute("UPDATE vehicle_write_locks SET status=?, updated_at=CURRENT_TIMESTAMP WHERE owner=?",
+                           (status, candidate_id))
+
+    def reserve_vehicle_write(self, vehicle_id: int, owner: str) -> bool:
+        """Persist a vehicle-wide write reservation across all application processes."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cursor = db.execute(
+                "INSERT OR IGNORE INTO vehicle_write_locks(vehicle_id,owner,status) VALUES (?,?, 'pending')",
+                (vehicle_id, owner),
+            )
+            return cursor.rowcount == 1
+
+    def finish_vehicle_write(self, vehicle_id: int, owner: str, status: str) -> None:
+        """Release only after a known-safe terminal outcome; unknown stays locked."""
+        with self._connect() as db:
+            if status in {"succeeded", "rejected", "released", "saved_unverified_details", "saved_with_mismatched_details"}:
+                db.execute("DELETE FROM vehicle_write_locks WHERE vehicle_id=? AND owner=?", (vehicle_id, owner))
+            else:
+                db.execute("UPDATE vehicle_write_locks SET status=?, updated_at=CURRENT_TIMESTAMP "
+                           "WHERE vehicle_id=? AND owner=?", (status, vehicle_id, owner))
+
+    def store_update_plan(self, plan_id: str, fingerprint: str, signature: str,
+                          plan_json: str) -> None:
+        with self._connect() as db:
+            db.execute("INSERT INTO update_plans(plan_id,fingerprint,signature,plan_json) VALUES (?,?,?,?)",
+                       (plan_id, fingerprint, signature, plan_json))
+
+    def update_plan(self, plan_id: str) -> dict[str, Any] | None:
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM update_plans WHERE plan_id=?", (plan_id,)).fetchone()
+            return dict(row) if row else None
+
+    def consume_update_plan(self, plan_id: str) -> bool:
+        with self._connect() as db:
+            cursor = db.execute("UPDATE update_plans SET status='reserved' WHERE plan_id=? AND status='ready'",
+                                 (plan_id,))
+            return cursor.rowcount == 1
+
+    def reserve_update(self, plan_id: str, vehicle_id: int) -> bool:
+        """Atomically consume one plan and acquire the same vehicle-wide write lock."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = db.execute("SELECT status FROM update_plans WHERE plan_id=?", (plan_id,)).fetchone()
+            if not plan or plan["status"] != "ready":
+                return False
+            owner = "update:" + plan_id
+            cursor = db.execute("INSERT OR IGNORE INTO vehicle_write_locks(vehicle_id,owner,status) "
+                                "VALUES (?,?, 'pending')", (vehicle_id, owner))
+            if cursor.rowcount != 1:
+                return False
+            db.execute("UPDATE update_plans SET status='reserved' WHERE plan_id=?", (plan_id,))
+            db.execute("INSERT INTO update_attempts(plan_id,status,detail) VALUES (?,'pending','reserved before network call')",
+                       (plan_id,))
+            return True
+
+    def finish_update(self, plan_id: str, vehicle_id: int, status: str, detail: str) -> None:
+        with self._connect() as db:
+            db.execute("UPDATE update_attempts SET status=?,detail=?,updated_at=CURRENT_TIMESTAMP WHERE plan_id=?",
+                       (status, detail[:500], plan_id))
+            if status in {"succeeded", "succeeded_unverified", "released"}:
+                db.execute("DELETE FROM vehicle_write_locks WHERE vehicle_id=? AND owner=?",
+                           (vehicle_id, "update:" + plan_id))
+            else:
+                db.execute("UPDATE vehicle_write_locks SET status=?,updated_at=CURRENT_TIMESTAMP "
+                           "WHERE vehicle_id=? AND owner=?",
+                           (status, vehicle_id, "update:" + plan_id))
+
+    def update_hmac_secret(self) -> bytes:
+        with self._connect() as db:
+            row = db.execute("SELECT secret FROM update_secret WHERE id=1").fetchone()
+            return bytes(row["secret"])
 
 
 def _as_number(value: Any) -> Decimal | None:
@@ -2657,17 +2806,9 @@ class Synchronizer:
         if not currency_verified:
             raise UnsafeWrite(currency_error or "Spritmonitor currency is not verified")
         # The preview refresh above establishes the candidate and existing safety gates.
-        # Take one final complete snapshot immediately before reserving/mutating; require
-        # the full record set to be unchanged so pagination races and ambiguous IDs fail closed.
+        # Acquire the durable shared vehicle lock before the final read so another
+        # application process cannot add/update between snapshot validation and mutation.
         initial_ids = _stable_fueling_id_map(initial_fuelings)
-        final_fuelings = sm.fuelings()
-        final_ids = _stable_fueling_id_map(final_fuelings)
-        if initial_ids != final_ids:
-            raise UnsafeWrite("Spritmonitor fueling snapshot changed during write preparation")
-        prewrite_ids = frozenset(final_ids)
-        reserved = self.store.reserve_write(candidate_id, candidate["quantity_kwh"], candidate["charge_ids"])
-        if not reserved:
-            raise UnsafeWrite("another request already reserved this candidate")
         values = _write_values(
             candidate, self.settings, include_position=include_position,
             manual_values=normalized_manual_values is not None,
@@ -2676,6 +2817,22 @@ class Synchronizer:
             values["quantity"] = normalized_manual_values["quantity_kwh"]
             values["price"] = normalized_manual_values["price"]
             values["note"] = candidate["manual_note"]
+        if not self.store.reserve_vehicle_write(self.settings.sm_vehicle_id, candidate_id):
+            raise UnsafeWrite("another Spritmonitor write is pending or requires reconciliation for this vehicle")
+        try:
+            final_fuelings = sm.fuelings()
+            final_ids = _stable_fueling_id_map(final_fuelings)
+        except Exception:
+            self.store.finish_vehicle_write(self.settings.sm_vehicle_id, candidate_id, "released")
+            raise UnsafeWrite("Spritmonitor fueling snapshot could not be verified; no add request was sent") from None
+        if initial_ids != final_ids:
+            self.store.finish_vehicle_write(self.settings.sm_vehicle_id, candidate_id, "released")
+            raise UnsafeWrite("Spritmonitor fueling snapshot changed during write preparation")
+        prewrite_ids = frozenset(final_ids)
+        reserved = self.store.reserve_write(candidate_id, candidate["quantity_kwh"], candidate["charge_ids"])
+        if not reserved:
+            self.store.finish_vehicle_write(self.settings.sm_vehicle_id, candidate_id, "released")
+            raise UnsafeWrite("another request already reserved this candidate")
         try:
             result = sm.add_fueling(values)
         except SpritmonitorWriteOutcome as exc:
