@@ -355,6 +355,102 @@ def test_official_upstream_vehicle_tank_fueling_and_costnote_shapes_validate(tmp
     assert snapshot["datasets"]["costsnotes"]["records"][0]["currencyid"] == 1
 
 
+def test_full_live_shapes_snapshot_and_cli_preserve_original_numeric_strings(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "source.sqlite3"
+    _sqlite(source)
+    vehicle = {
+        "id": 42, "make": "Example", "model": "Model X", "consumption": "",
+        "consumptionunit": "kWh/100km", "tripsum": "0.00", "tripunit": "km",
+        "quantitysum": "12.50", "maintank": 1, "maintanktype": 5, "picture_ts": 1700000000,
+        "bcconsumptionunit": "kWh/100km", "country": "NL", "sign": "EX-123",
+    }
+    live_config = {
+        "id": 42, "manufid": 12, "modelname": "Model X", "model": 345,
+        "signcity": "EX", "signrest": "123", "note": "", "country": "NL",
+        "visibility": 0, "type": 1, "constyear": 2024, "power": 200,
+        "tankvolume": "", "tripunit": 1, "bcunit": 2, "transmission": 2,
+        "fuelconfiguration": 2, "catalogmileage": "0.00",
+    }
+    live_tanks = [
+        {"id": 1, "fuelsorttype": 5, "quantityunittype": 3, "name": "Electricity",
+         "consumption": "", "consumptionunit": "kWh/100km", "consumptionunitid": 9,
+         "co2": "0.00", "co2tripsum": "", "co2quantitysum": "0.00", "costsum": "",
+         "costsumunit": "EUR", "costtripsum": "0.00", "tripsum": "", "tripsumunit": "km",
+         "quantitysum": "12.50", "quantitysumunit": "kWh", "maxkmpos": ""},
+        {"id": 2, "fuelsorttype": 5, "quantityunittype": 3, "name": "Second",
+         "consumption": "0.00", "consumptionunit": "kWh/100km", "consumptionunitid": 9,
+         "co2": "0.00", "co2tripsum": "0.00", "co2quantitysum": "0.00", "costsum": "0.00",
+         "costsumunit": "EUR", "costtripsum": "0.00", "tripsum": "0.00", "tripsumunit": "km",
+         "quantitysum": "0.00", "quantitysumunit": "kWh", "maxkmpos": "0.00"},
+    ]
+
+    def make_reader():
+        return _reader(
+            vehicle_records=[vehicle],
+            config_payload=live_config,
+            reference_overrides={
+                "tanks": live_tanks,
+                "fuelsorts": [{"id": 10, "type": 5, "name": "Electricity"}],
+            },
+        )
+
+    reader, _ = make_reader()
+    snapshot = reader.snapshot()
+    vehicle_copy = snapshot["datasets"]["reference"]["vehicles"][0]
+    assert vehicle_copy["consumption"] == "" and vehicle_copy["tripsum"] == "0.00"
+    assert snapshot["datasets"]["reference"]["getconfig"]["tankvolume"] == ""
+    assert snapshot["datasets"]["reference"]["getconfig"]["catalogmileage"] == "0.00"
+    assert snapshot["datasets"]["reference"]["tanks"][0]["consumption"] == ""
+    assert snapshot["datasets"]["reference"]["tanks"][0]["maxkmpos"] == ""
+    assert snapshot["datasets"]["reference"]["tanks"][1]["maxkmpos"] == "0.00"
+
+    import backup_tool
+
+    cli_session = make_reader()[1]
+    monkeypatch.setenv("SPRITMONITOR_BEARER_TOKEN", "test-token")
+    monkeypatch.setenv("SPRITMONITOR_APPLICATION_ID", "test-application")
+    monkeypatch.setattr(backup_tool.requests, "Session", lambda: cli_session)
+    result = backup_tool.main(["--vehicle-id", "42", "--database", str(source),
+                               "--output-dir", str(tmp_path / "out"), "--api-url", "https://api.example/v1"])
+    assert result == 0
+    assert "Backup complete" in capsys.readouterr().out
+    bundle = next(path for path in (tmp_path / "out").iterdir() if not path.name.endswith(".incomplete"))
+    snapshot = json.loads((bundle / "spritmonitor.json").read_text())
+    archived_vehicle = snapshot["datasets"]["reference"]["vehicles"][0]
+    assert archived_vehicle["consumption"] == ""
+    assert archived_vehicle["tripsum"] == "0.00"
+    assert archived_vehicle["quantitysum"] == "12.50"
+    assert snapshot["datasets"]["reference"]["getconfig"]["tankvolume"] == ""
+    assert snapshot["datasets"]["reference"]["tanks"][0]["consumption"] == ""
+    assert snapshot["datasets"]["reference"]["tanks"][0]["maxkmpos"] == ""
+    assert snapshot["datasets"]["reference"]["tanks"][1]["maxkmpos"] == "0.00"
+    assert snapshot["datasets"]["reference"]["fuelsorts"][0]["type"] == 5
+
+
+@pytest.mark.parametrize("invalid", ["NaN", "Infinity", "0.00;drop", "1,25", "--1.0", True])
+def test_invalid_vehicle_numeric_values_fail_closed(tmp_path, invalid):
+    source = tmp_path / "source.sqlite3"
+    _sqlite(source)
+    reader, _ = _reader(vehicle_records=[{"id": 42, "consumption": invalid}])
+    with pytest.raises(BackupError):
+        create_backup(reader=reader, vehicle_id=42, database_path=source, output_dir=tmp_path / "out")
+    incomplete = next((tmp_path / "out").glob("*.incomplete"))
+    assert json.loads((incomplete / "INCOMPLETE.json").read_text())["status"] == "incomplete"
+
+
+@pytest.mark.parametrize("invalid", ["NaN", "Infinity", "0.00;drop", "1,25", False])
+def test_invalid_tank_numeric_values_fail_closed(tmp_path, invalid):
+    source = tmp_path / "source.sqlite3"
+    _sqlite(source)
+    reader, _ = _reader(reference_overrides={"tanks": [
+        {"id": 1, "consumption": invalid}, {"id": 2, "name": "aux"},
+    ]})
+    with pytest.raises(BackupError):
+        create_backup(reader=reader, vehicle_id=42, database_path=source, output_dir=tmp_path / "out")
+    incomplete = next((tmp_path / "out").glob("*.incomplete"))
+    assert json.loads((incomplete / "INCOMPLETE.json").read_text())["status"] == "incomplete"
+
+
 @pytest.mark.parametrize("reference,invalid", [
     ("tanks", None),
     ("tanks", [{"id": 1}, {"id": 1}]),

@@ -12,6 +12,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import stat
@@ -170,8 +171,20 @@ def _canonical_id(value: Any) -> str | None:
 
 
 def _is_finite_number(value: Any) -> bool:
-    return (not isinstance(value, bool) and isinstance(value, (int, float, Decimal))
-            and Decimal(str(value)).is_finite())
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        # Spritmonitor can use an empty string for an unset optional numeric setting.
+        if value == "":
+            return True
+        if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value) is None:
+            return False
+    if not isinstance(value, (str, int, float, Decimal)):
+        return False
+    try:
+        return Decimal(str(value)).is_finite()
+    except Exception:
+        return False
 
 
 def _validate_reference_array(payload: Any, *, label: str) -> list[dict[str, Any]]:
@@ -186,6 +199,8 @@ def _validate_reference_array(payload: Any, *, label: str) -> list[dict[str, Any
         if row["id"] in seen:
             raise BackupError(f"duplicate_{label}_id")
         seen.add(row["id"])
+        if label == "fuelsorts" and "type" in row and row["type"] is not None and type(row["type"]) is not int:
+            raise BackupError("invalid_fuelsorts_shape")
     return payload
 
 
@@ -196,7 +211,7 @@ def _validate_tanks(payload: Any) -> list[dict[str, Any]]:
     numeric_fields = {"id", "fuelsorttype", "quantityunittype", "consumptionunitid"}
     numeric_values = {"consumption", "co2", "co2tripsum", "co2quantitysum", "costsum",
                       "costtripsum", "tripsum", "quantitysum"}
-    string_fields = {"name", "consumptionunit", "costsumunit", "tripsumunit", "quantitysumunit"}
+    string_fields = {"name", "consumptionunit", "costsumunit", "tripsumunit", "quantitysumunit", "maxkmpos"}
     for tank in payload:
         if not isinstance(tank, dict) or type(tank.get("id")) is not int or tank["id"] <= 0:
             raise BackupError("invalid_tanks_shape")
@@ -294,9 +309,7 @@ def _validate_vehicle_config(payload: Any, vehicle_id: int) -> dict[str, Any]:
             raise BackupError("config_shape_invalid")
     for key in numeric_fields:
         value = payload.get(key)
-        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float, Decimal))):
-            raise BackupError("config_shape_invalid")
-        if isinstance(value, (float, Decimal)) and not Decimal(str(value)).is_finite():
+        if value is not None and not _is_finite_number(value):
             raise BackupError("config_shape_invalid")
     return payload
 
