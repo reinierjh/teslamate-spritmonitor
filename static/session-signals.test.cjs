@@ -74,7 +74,7 @@ class FakeElement {
   click() {
     if (!this.disabled) this.dispatchEvent({ type: "click", currentTarget: this });
   }
-  focus() {}
+  focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   showModal() { this.open = true; }
   close() {
     this.open = false;
@@ -1480,10 +1480,19 @@ test("large previews and comparisons render in accessible batches without losing
   const count = 500;
   const preview = Array.from({ length: count }, (_, index) => candidate(`batch-${String(index + 1).padStart(3, "0")}`));
   const comparison = Array.from({ length: count }, (_, index) => ({
-    status: "unmatched",
+    status: index === 0 ? "matched" : index < 3 ? "ambiguous" : "unmatched",
     spritmonitor: { id: index + 1, date: `2026-12-${String((index % 28) + 1).padStart(2, "0")}`, odometer: index, quantity: 10, cost: 5, currencyid: 1, attributes: [] },
-    teslamate: null,
-    differences: [],
+    teslamate: index < 3 ? { date: "2026-12-01", odometer_km: 10, quantity_kwh: 9, price: 5, price_currency: "EUR", charge_ids: [index + 1] } : null,
+    differences: index === 0
+      ? [{ field: "quantity", existing: "10", source: "9", interpretation: "difference exceeds the explicit 0.05 kWh comparison tolerance; TeslaMate energy is an estimate" }]
+      : index === 1
+        ? [
+          { field: "attributes", existing: [], source: null, interpretation: "not compared: tire/trailer attribution is not reliably known for this historical interval" },
+          { field: "cost", existing: null, source: null, interpretation: "comparison status unknown" },
+        ]
+        : index === 2
+          ? [{ field: "cost", existing: "5", source: "4", interpretation: "difference exceeds the explicit 0.01 currency-unit comparison tolerance" }]
+          : [],
     reasons: [],
   }));
   const mock = loadMockedApp(preview, { reconciliationItems: comparison });
@@ -1493,8 +1502,11 @@ test("large previews and comparisons render in accessible batches without losing
   const document = mock.document;
   assert.equal(document.querySelectorAll(".candidate-card").length, 25, "only the first page creates candidate cards");
   assert.equal(document.querySelector(".summary-item--eligible .summary-item__num")?.textContent, "500", "summary counts every candidate");
+  assert.equal(document.getElementById("new-session-count").textContent, "500", "the New sessions tab keeps the full preview count");
   assert.match(document.getElementById("candidate-pagination").textContent, /Showing 25 of 500 sessions/);
   assert.equal(mock.requests.some(({ url }) => url === "/api/v1/reconciliation"), false, "comparison is not fetched on startup");
+  const newTab = document.getElementById("new-sessions-tab");
+  const existingTab = document.getElementById("existing-entries-tab");
 
   let more = document.querySelector("#candidate-pagination .pagination-button");
   assert.ok(more);
@@ -1508,20 +1520,64 @@ test("large previews and comparisons render in accessible batches without losing
 
   const loadComparison = document.getElementById("refresh-reconciliation");
   assert.match(loadComparison.getAttribute("aria-label"), /Load Spritmonitor comparison/);
-  loadComparison.click();
+  let prevented = false;
+  newTab.dispatchEvent({ type: "keydown", key: "End", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, "End moves keyboard focus to the last tab");
+  assert.equal(document.activeElement, existingTab, "keyboard tab focus follows the roving tab stop");
+  assert.equal(existingTab.getAttribute("aria-selected"), "true");
+  assert.equal(existingTab.getAttribute("tabindex"), "0");
+  assert.equal(document.getElementById("comparison").hidden, false);
+  assert.equal(document.getElementById("preview").hidden, true);
   await tick();
   await tick();
-  assert.equal(document.querySelectorAll(".reconciliation-record").length, 25, "comparison also renders only its first page");
-  assert.match(document.getElementById("reconciliation-status").textContent, /500 records returned/);
-  assert.match(document.querySelector(".list-pagination").textContent, /Showing 25 of 500 records/);
+  assert.equal(mock.requests.filter(({ url }) => url === "/api/v1/reconciliation").length, 1, "opening Existing entries loads the comparison once");
+  assert.equal(document.getElementById("existing-entry-count").textContent, "500");
+  assert.equal(document.getElementById("possible-difference-count").textContent, "2", "only explicit comparison differences are included");
+  assert.equal(document.querySelectorAll(".reconciliation-record").length, 2, "the default filter shows possible differences only");
+  assert.match(document.getElementById("reconciliation-status").textContent, /500 records returned · 2 with possible differences/);
+  assert.match(document.getElementById("reconciliation-content").textContent, /difference exceeds the explicit 0\.05 kWh/);
+  assert.equal(document.getElementById("reconciliation-content").querySelector(".reconciliation-record").querySelector(".candidate-write"), null, "existing records have no write action");
+  assert.match(document.querySelector(".list-pagination").textContent, /Showing 2 of 2 entries with possible differences/);
+  assert.equal(document.querySelector(".list-pagination .pagination-button"), null);
+
+  const allEntries = document.getElementById("filter-all-entries");
+  allEntries.click();
+  assert.equal(allEntries.getAttribute("aria-pressed"), "true");
+  assert.equal(document.getElementById("filter-possible-differences").getAttribute("aria-pressed"), "false");
+  assert.equal(document.querySelectorAll(".reconciliation-record").length, 25, "All entries keeps ambiguous and unmatched records in the paginated list");
+  assert.match(document.querySelector(".list-pagination").textContent, /Showing 25 of 500 entries/);
+  assert.match(document.getElementById("reconciliation-content").textContent, /Uncertain match/);
+  assert.match(document.getElementById("reconciliation-content").textContent, /No possible match identified/);
+  assert.equal(mock.requests.filter(({ url }) => url === "/api/v1/reconciliation").length, 1, "filter changes are local and do not refetch");
   let comparisonMore = document.querySelector(".list-pagination .pagination-button");
   assert.ok(comparisonMore);
   comparisonMore.click();
   while ((comparisonMore = document.querySelector(".list-pagination .pagination-button"))) comparisonMore.click();
   assert.equal(document.querySelectorAll(".reconciliation-record").length, 500);
-  assert.match(document.querySelector(".list-pagination").textContent, /Showing 500 of 500 records/);
+  assert.match(document.querySelector(".list-pagination").textContent, /Showing 500 of 500 entries/);
   assert.equal(document.querySelectorAll(".reconciliation-record__index")[0].textContent, "EXISTING RECORD · 1");
   assert.equal(document.querySelectorAll(".reconciliation-record__index").at(-1).textContent, "EXISTING RECORD · 500");
+  let arrowPrevented = false;
+  existingTab.dispatchEvent({ type: "keydown", key: "ArrowLeft", preventDefault() { arrowPrevented = true; } });
+  assert.equal(arrowPrevented, true, "left arrow navigates the tab pattern");
+  assert.equal(document.activeElement, newTab);
+  assert.equal(newTab.getAttribute("aria-selected"), "true");
+  assert.equal(document.getElementById("preview").hidden, false);
+  assert.equal(document.getElementById("comparison").hidden, true);
+  assert.equal(mock.requests.filter(({ url }) => url === "/api/v1/reconciliation").length, 1, "switching away and back does not auto-refresh existing results");
+
+  loadComparison.click();
+  await tick();
+  await tick();
+  assert.equal(mock.requests.filter(({ url }) => url === "/api/v1/reconciliation").length, 2, "the existing-entry refresh remains available");
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  assert.match(html, /id="new-sessions-tab"[^>]*role="tab"[^>]*aria-selected="true"/);
+  assert.match(html, /id="existing-entries-tab"[^>]*role="tab"[^>]*aria-selected="false"/);
+  assert.match(html, /id="preview"[^>]*role="tabpanel"/);
+  assert.match(html, /id="comparison"[^>]*role="tabpanel"[^>]*hidden/);
+  assert.match(html, /Possible differences/);
+  assert.match(html, /All entries/);
+  assert.match(html, /Compare only · read only/);
   assert.ok(mock.requests.every(({ url, method }) => url.startsWith("/api/v1/") && method === "GET"), "all preview and comparison calls are mocked reads; no write occurs");
 });
 

@@ -39,6 +39,29 @@ For proxy access, configure `SYNC_ALLOWED_HOSTS` for the upstream Host header. P
 
 For example, a Caddy `reverse_proxy` behind authentication on **every route** can use `header_up X-Sync-API-Token {$SYNC_API_TOKEN}` to overwrite any client-supplied header with a server-side environment variable. Supply that variable securely to Caddy, set the same token for the backend, and only then enable `UI_PROXY_MANAGED_AUTH=true`. Do not commit either environment file. Verify that unauthenticated requests are rejected and that direct backend access is restricted to localhost before relying on this mode.
 
+## Back up before editing existing entries
+
+The backup tool uses only read requests and copies the local SQLite state with SQLite's backup API. It creates a private bundle under the persistent application volume, with checksums and an integrity report. It cannot export hidden fields or guarantee that every field can be restored. Existing-entry updates are not yet available.
+
+Rebuild the application, then run:
+
+```sh
+docker compose up -d --build
+docker compose exec -T teslamate-spritmonitor-sync sh -c \
+  'python /app/backup_tool.py --vehicle-id "$SPRITMONITOR_VEHICLE_ID" --database "$DATABASE_PATH" --output-dir /data/backups'
+```
+
+Only continue if the command reports completion. Copy the bundles outside the container volume into a new private directory on the Docker host:
+
+```sh
+umask 077
+destination=$(mktemp -d "${HOME}/spritmonitor-backups-XXXXXX")
+docker cp teslamate-spritmonitor-sync:/data/backups/. "$destination/"
+printf 'Private host copy: %s\n' "$destination"
+```
+
+Check the bundle's `manifest.json`, including its completion status, file checksums and limitations. Keep a protected copy on a separate machine or backup medium. The files contain private vehicle, location and charging data; do not upload them or share them publicly. An `.incomplete` or `.partial` bundle is not a usable backup.
+
 ## Development and SBOM
 
 `requirements.txt` is a hashed Python 3.12 lock. Run `python -m pip install -r requirements-dev.txt` and `python -m pytest -q`. `sbom.cdx.json` is a reproducible CycloneDX 1.6 SBOM for Python application dependencies; regenerate it with `scripts/generate_sbom.sh`. It identifies the base image but excludes OS packages, the Python standard library and preinstalled tools. Scan the built image separately for a complete inventory.

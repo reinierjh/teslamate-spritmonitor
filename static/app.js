@@ -9,9 +9,11 @@
     reconciliation: null,
     reconciliationLoading: false,
     reconciliationVisibleCount: 0,
+    reconciliationFilter: "possible",
     previewOrderedItems: [],
     previewVisibleCount: 0,
     reconciliationList: null,
+    activeDashboardTab: "new",
     tyres: [],
     trailerDays: [],
     settingsTokenLoaded: "",
@@ -1269,6 +1271,7 @@
     });
     state.previewOrderedItems = ordered;
     state.previewVisibleCount = Math.min(PAGE_SIZE, ordered.length);
+    el("new-session-count").textContent = numberLabel(items.length);
     renderAlerts(payload);
     renderSummary(items);
     const list = el("candidate-list");
@@ -1318,6 +1321,17 @@
       unmatched: { label: "No possible match identified", kind: "unmatched" },
     };
     return statuses[status] || { label: "Status unclear", kind: "uncertain" };
+  }
+
+  function isExplicitReconciliationDifference(item) {
+    const differences = Array.isArray(item?.differences) ? item.differences : [];
+    return differences.some((difference) => {
+      const interpretation = typeof difference?.interpretation === "string"
+        ? difference.interpretation.trim()
+        : "";
+      return /^(?:difference exceeds the explicit\b|date matches any exact session start\/end date\b|odometer identity uses nearest whole km\b)/i
+        .test(interpretation);
+    });
   }
 
   function renderReconciliationItem(item, index) {
@@ -1408,13 +1422,16 @@
     button.setAttribute("aria-label", `${action} Spritmonitor comparison`);
   }
 
-  function updateReconciliationPagination(list, total, shown) {
+  function updateReconciliationPagination(list, items, shown, filter) {
+    const total = items.length;
     const pagination = element("div", "list-pagination");
     pagination.setAttribute("role", "status");
     pagination.setAttribute("aria-live", "polite");
     let visibleCount = shown;
     const refresh = () => {
-      pagination.replaceChildren(element("span", "pagination-status", `Showing ${numberLabel(visibleCount)} of ${numberLabel(total)} records`));
+      pagination.replaceChildren(element("span", "pagination-status", filter === "possible"
+        ? `Showing ${numberLabel(visibleCount)} of ${numberLabel(total)} entries with possible differences`
+        : `Showing ${numberLabel(visibleCount)} of ${numberLabel(total)} entries`));
       if (visibleCount >= total) return;
       const button = element("button", "button button--quiet pagination-button", `Show ${numberLabel(Math.min(PAGE_SIZE, total - visibleCount))} more records`);
       button.type = "button";
@@ -1423,7 +1440,7 @@
         if (state.reconciliationList !== list) return;
         const start = visibleCount;
         visibleCount = Math.min(start + PAGE_SIZE, total);
-        state.reconciliation.items.slice(start, visibleCount)
+        items.slice(start, visibleCount)
           .forEach((item, index) => list.append(renderReconciliationItem(item, start + index)));
         state.reconciliationVisibleCount = visibleCount;
         refresh();
@@ -1436,7 +1453,15 @@
 
   function renderReconciliation(payload) {
     const content = el("reconciliation-content");
-    const items = payload.items;
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    const possibleDifferences = items.filter(isExplicitReconciliationDifference);
+    const visibleItems = state.reconciliationFilter === "possible" ? possibleDifferences : items;
+    el("existing-entry-count").textContent = numberLabel(items.length);
+    el("possible-difference-count").textContent = numberLabel(possibleDifferences.length);
+    el("all-entry-count").textContent = numberLabel(items.length);
+    el("reconciliation-filters").hidden = false;
+    el("filter-possible-differences").setAttribute("aria-pressed", String(state.reconciliationFilter === "possible"));
+    el("filter-all-entries").setAttribute("aria-pressed", String(state.reconciliationFilter === "all"));
     content.replaceChildren();
     const warningSummary = renderWarningSummary(Array.isArray(payload.warnings) ? payload.warnings : []);
     if (warningSummary) content.append(warningSummary);
@@ -1448,17 +1473,68 @@
       empty.append(element("strong", "", "No records returned"));
       empty.append(element("span", "", "The comparison response did not include any Spritmonitor records."));
       content.append(empty);
+    } else if (!visibleItems.length) {
+      state.reconciliationList = null;
+      const empty = element("div", "empty-state reconciliation-empty");
+      empty.append(element("span", "empty-state__mark", "↔"));
+      empty.append(element("strong", "", "No possible differences identified"));
+      empty.append(element("span", "", "No comparable differences were identified from the returned details. This does not confirm that records are identical. Choose All entries to review ambiguous, unmatched or unverified records."));
+      content.append(empty);
     } else {
       const list = element("div", "reconciliation-list");
       state.reconciliationList = list;
-      state.reconciliationVisibleCount = Math.min(PAGE_SIZE, items.length);
-      items.slice(0, PAGE_SIZE).forEach((item, index) => list.append(renderReconciliationItem(item, index)));
+      state.reconciliationVisibleCount = Math.min(PAGE_SIZE, visibleItems.length);
+      visibleItems.slice(0, PAGE_SIZE).forEach((item, index) => list.append(renderReconciliationItem(item, index)));
       content.append(list);
-      content.append(updateReconciliationPagination(list, items.length, state.reconciliationVisibleCount));
+      const pagination = updateReconciliationPagination(list, visibleItems, state.reconciliationVisibleCount, state.reconciliationFilter);
+      content.append(pagination);
     }
     content.setAttribute("aria-busy", "false");
-    el("reconciliation-status").textContent = `Updated at ${new Intl.DateTimeFormat(currentLocale(), { hour: "2-digit", minute: "2-digit" }).format(new Date())} · ${numberLabel(items.length)} ${items.length === 1 ? "record" : "records"} returned`;
+    el("reconciliation-status").textContent = `Updated at ${new Intl.DateTimeFormat(currentLocale(), { hour: "2-digit", minute: "2-digit" }).format(new Date())} · ${numberLabel(items.length)} ${items.length === 1 ? "record" : "records"} returned · ${numberLabel(possibleDifferences.length)} with possible differences`;
     setReconciliationButton("Refresh comparison");
+  }
+
+  function setReconciliationFilter(filter) {
+    if (!state.reconciliation || !["possible", "all"].includes(filter)) return;
+    state.reconciliationFilter = filter;
+    renderReconciliation(state.reconciliation);
+  }
+
+  function activateDashboardTab(tabName, { focus = false } = {}) {
+    const isNew = tabName === "new";
+    const tab = el(isNew ? "new-sessions-tab" : "existing-entries-tab");
+    const otherTab = el(isNew ? "existing-entries-tab" : "new-sessions-tab");
+    const panel = el(isNew ? "preview" : "comparison");
+    const otherPanel = el(isNew ? "comparison" : "preview");
+    state.activeDashboardTab = tabName;
+    tab.setAttribute("aria-selected", "true");
+    tab.setAttribute("tabindex", "0");
+    tab.classList.add("is-active");
+    otherTab.setAttribute("aria-selected", "false");
+    otherTab.setAttribute("tabindex", "-1");
+    otherTab.classList.remove("is-active");
+    panel.hidden = false;
+    otherPanel.hidden = true;
+    if (focus) tab.focus();
+    if (!isNew && !state.reconciliation && !state.reconciliationLoading) loadReconciliation();
+  }
+
+  function handleDashboardTabKeydown(event) {
+    const current = event.currentTarget.id === "new-sessions-tab" ? "new" : "existing";
+    const next = current === "new" ? "existing" : "new";
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      activateDashboardTab(next, { focus: true });
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      activateDashboardTab(next, { focus: true });
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      activateDashboardTab("new", { focus: true });
+    } else if (event.key === "End") {
+      event.preventDefault();
+      activateDashboardTab("existing", { focus: true });
+    }
   }
 
   async function loadReconciliation() {
@@ -1998,6 +2074,12 @@
 
   el("refresh-preview").addEventListener("click", () => loadPreview({ showLoading: true }));
   el("refresh-reconciliation").addEventListener("click", loadReconciliation);
+  el("new-sessions-tab").addEventListener("click", () => activateDashboardTab("new"));
+  el("existing-entries-tab").addEventListener("click", () => activateDashboardTab("existing"));
+  el("new-sessions-tab").addEventListener("keydown", handleDashboardTabKeydown);
+  el("existing-entries-tab").addEventListener("keydown", handleDashboardTabKeydown);
+  el("filter-possible-differences").addEventListener("click", () => setReconciliationFilter("possible"));
+  el("filter-all-entries").addEventListener("click", () => setReconciliationFilter("all"));
   el("tyres-form").addEventListener("submit", saveTyre);
   el("trailer-form").addEventListener("submit", saveTrailerDay);
   el("confirm-form").addEventListener("submit", writeCandidate);
