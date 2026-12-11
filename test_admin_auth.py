@@ -141,3 +141,62 @@ def test_reconciliation_upstream_failure_does_not_expose_exception_text(admin_cl
     assert response.status_code == 502
     assert "secret-token-at-private-upstream" not in response.text
     assert response.json()["detail"] == "Upstream request failed: RuntimeError"
+
+
+def test_write_route_accepts_confirmed_manual_values_and_passes_them_to_sync(admin_client, monkeypatch):
+    client, module, token = admin_client
+
+    class CapturingSync:
+        def write(self, candidate_id, fingerprint, confirm, manual_values):
+            return {"candidate_id": candidate_id, "fingerprint": fingerprint,
+                    "confirm": confirm, "manual_values": manual_values}
+
+    monkeypatch.setattr(module, "sync", CapturingSync())
+    payload = {
+        "candidate_id": "a" * 24,
+        "fingerprint": "b" * 64,
+        "confirm": True,
+        "manual_values": {"quantity_kwh": 8.25, "price": 0, "confirmed": True},
+    }
+
+    response = client.post("/api/v1/write", headers={"X-Sync-API-Token": token}, json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["manual_values"] == payload["manual_values"]
+
+
+@pytest.mark.parametrize("manual_values", [
+    {"quantity_kwh": 0, "price": 1, "confirmed": True},
+    {"quantity_kwh": 1, "price": -1, "confirmed": True},
+    {"quantity_kwh": 1, "price": 1, "confirmed": False},
+    {"quantity_kwh": "1", "price": 1, "confirmed": True},
+    {"quantity_kwh": True, "price": 1, "confirmed": True},
+])
+def test_write_route_rejects_invalid_manual_value_payload(admin_client, manual_values):
+    client, _module, token = admin_client
+    response = client.post("/api/v1/write", headers={"X-Sync-API-Token": token}, json={
+        "candidate_id": "a" * 24, "fingerprint": "b" * 64, "confirm": True,
+        "manual_values": manual_values,
+    })
+    assert response.status_code == 422
+
+
+def test_unconfirmed_manual_values_are_rejected_before_sync_call(admin_client, monkeypatch):
+    client, module, token = admin_client
+
+    class UnexpectedSyncCall:
+        called = False
+
+        def write(self, *_args):
+            self.called = True
+            raise AssertionError("unconfirmed manual values must not reach sync")
+
+    sync = UnexpectedSyncCall()
+    monkeypatch.setattr(module, "sync", sync)
+    response = client.post("/api/v1/write", headers={"X-Sync-API-Token": token}, json={
+        "candidate_id": "a" * 24, "fingerprint": "b" * 64, "confirm": True,
+        "manual_values": {"quantity_kwh": 1, "price": 1, "confirmed": False},
+    })
+
+    assert response.status_code == 422
+    assert sync.called is False

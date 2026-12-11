@@ -8,7 +8,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
 
 from sync_service import (Settings, StateStore, StrictAllowedHostMiddleware, SyncError,
                           Synchronizer, UnsafeWrite)
@@ -43,10 +43,19 @@ class TrailerDayInput(BaseModel):
     trailer: StrictBool
 
 
+class ManualValuesInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    quantity_kwh: StrictInt | StrictFloat = Field(gt=0, allow_inf_nan=False)
+    price: StrictInt | StrictFloat = Field(ge=0, allow_inf_nan=False)
+    confirmed: Literal[True]
+
+
 class WriteInput(BaseModel):
     candidate_id: str = Field(min_length=24, max_length=24, pattern="^[a-f0-9]+$")
     fingerprint: str = Field(min_length=64, max_length=64, pattern="^[a-f0-9]{64}$")
     confirm: bool = False
+    manual_values: ManualValuesInput | None = None
 
 
 def require_admin(
@@ -128,7 +137,8 @@ def remove_trailer_day(day: date) -> dict:
 @app.post("/api/v1/write", dependencies=[Depends(require_admin)])
 def write(payload: WriteInput) -> dict:
     try:
-        return sync.write(payload.candidate_id, payload.fingerprint, payload.confirm)
+        manual_values = payload.manual_values.model_dump() if payload.manual_values is not None else None
+        return sync.write(payload.candidate_id, payload.fingerprint, payload.confirm, manual_values)
     except UnsafeWrite as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SyncError as exc:

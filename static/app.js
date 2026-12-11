@@ -11,6 +11,8 @@
     tyres: [],
     trailerDays: [],
     selectedCandidate: null,
+    manualReviewMode: false,
+    manualValues: null,
     writing: false,
   };
 
@@ -20,11 +22,24 @@
   const confirmDialog = el("confirm-dialog");
   const confirmCheck = el("dialog-confirm-check");
   const dialogSubmit = el("dialog-submit");
+  const dialogEdit = el("dialog-edit");
+  const dialogCheckLabel = document.querySelector(".dialog-check");
 
   const tireNames = {
     summertires: "Summer tyres",
     wintertires: "Winter tyres",
     allyeartires: "All-season tyres",
+  };
+
+  const drivingStyleNames = {
+    slow: "Moderate",
+    normal: "Normal",
+    fast: "Fast",
+  };
+
+  const streetNames = {
+    autobahn: "Motorway",
+    city: "City",
   };
 
   const reasonTranslations = [
@@ -176,14 +191,20 @@
             ? "Enter your token to continue."
           : checkbox?.checked
             ? ""
-            : "Tick the box after checking the details.";
+            : button.dataset.manualReview === "true"
+              ? "Check each source segment before entering your totals."
+              : "Tick the box after checking the details.";
         note.hidden = Boolean(authReady && checkbox?.checked);
       }
     });
     document.querySelectorAll(".setting-form button[type='submit']").forEach((button) => {
       button.disabled = !authReady || button.form?.dataset.busy === "true";
     });
-    dialogSubmit.disabled = !confirmCheck.checked || !authReady || state.writing;
+    const manualInputsReady = !state.manualReviewMode || state.manualValues !== null || Boolean(readManualValues());
+    dialogSubmit.disabled = !authReady || state.writing || (state.manualReviewMode
+      ? state.manualValues === null ? !manualInputsReady : !confirmCheck.checked
+      : !confirmCheck.checked);
+    dialogEdit.hidden = !state.manualReviewMode || state.manualValues === null || state.writing;
   }
 
   async function loadUiConfig() {
@@ -228,9 +249,9 @@
 
   function renderSummary(items) {
     const counts = {
-      eligible: items.filter((item) => item.status === "eligible_for_explicit_write").length,
-      review: items.filter((item) => item.status === "review_required").length,
-      blocked: items.filter((item) => item.status === "blocked").length,
+      eligible: items.filter((item) => item.manual_review_eligible !== true && item.status === "eligible_for_explicit_write").length,
+      review: items.filter((item) => item.manual_review_eligible === true || item.status === "review_required").length,
+      blocked: items.filter((item) => item.manual_review_eligible !== true && item.status === "blocked").length,
     };
     const target = el("summary");
     target.replaceChildren();
@@ -251,6 +272,35 @@
     const metric = element("div", `metric${className ? ` ${className}` : ""}`);
     metric.append(element("dt", "", label), element("dd", "", value));
     target.append(metric);
+  }
+
+  function drivingStyleLabel(candidate) {
+    const attributes = Array.isArray(candidate?.attributes) ? candidate.attributes : [];
+    const styles = [...new Set(attributes
+      .filter((attribute) => typeof attribute === "string" && Object.prototype.hasOwnProperty.call(drivingStyleNames, attribute.toLowerCase()))
+      .map((attribute) => drivingStyleNames[attribute.toLowerCase()]))];
+    return styles.length ? styles.join(" · ") : "Not set";
+  }
+
+  function otherAttributeLabel(candidate) {
+    const attributes = Array.isArray(candidate?.attributes) ? candidate.attributes : [];
+    const otherAttributes = attributes.filter((attribute) =>
+      typeof attribute !== "string" || !Object.prototype.hasOwnProperty.call(drivingStyleNames, attribute.toLowerCase()),
+    );
+    return otherAttributes.length
+      ? otherAttributes.map((attribute) => attribute === "trailer" ? "Trailer" : (tireNames[attribute] || attribute)).join(" · ")
+      : "—";
+  }
+
+  function streetTypesLabel(candidate) {
+    if (candidate?.streets === null || candidate?.streets === undefined || candidate.streets === "") return "Not set";
+    if (typeof candidate.streets !== "string") return "Unavailable";
+    const streets = [...new Set(candidate.streets.split(",").map((street) => street.trim()).filter(Boolean))];
+    if (!streets.length) return "Not set";
+    return streets.map((street) => {
+      const key = street.toLowerCase();
+      return Object.prototype.hasOwnProperty.call(streetNames, key) ? streetNames[key] : `Unrecognised (${street})`;
+    }).join(" · ");
   }
 
   function priceAmount(candidate) {
@@ -378,13 +428,88 @@
       && Number.isFinite(Number(quantity));
   }
 
-  function renderCost(candidate) {
-    const cost = costPresentation(candidate);
+  function renderCost(candidate, manualReview = false) {
+    const cost = manualReview
+      ? {
+          kind: "incomplete",
+          label: "Suggested total price · uncertain",
+          value: priceText(candidate) ? formatPrice(candidate) : "No proposed total",
+          note: "Preview only. Check the source records and enter the total price yourself; no total is automatically fixed.",
+        }
+      : costPresentation(candidate);
     const panel = element("div", `candidate-cost candidate-cost--${cost.kind}`);
     panel.append(element("span", "candidate-cost__label", cost.label));
     panel.append(element("strong", "candidate-cost__value", cost.value));
     if (cost.note) panel.append(element("p", "candidate-cost__note", cost.note));
     return panel;
+  }
+
+  function manualReviewAvailable(candidate) {
+    return candidate?.manual_review_eligible === true
+      && typeof candidate.candidate_id === "string"
+      && Boolean(candidate.candidate_id.trim())
+      && typeof candidate.write_fingerprint === "string"
+      && Boolean(candidate.write_fingerprint.trim())
+      && Array.isArray(candidate.sessions)
+      && candidate.sessions.length > 0;
+  }
+
+  function sourceValue(value) {
+    if (value === null || value === undefined || value === "") return "Not provided";
+    if (typeof value === "number") return Number.isFinite(value) ? numberLabel(value, 3) : "Not available";
+    if (typeof value === "string") return value.trim() || "Not provided";
+    if (typeof value === "boolean") return value ? "Yes" : "No";
+    return "Not available";
+  }
+
+  function renderSplitSessions(candidate) {
+    const section = element("section", "split-review");
+    section.setAttribute("aria-label", "Split charging sessions from TeslaMate");
+    const heading = element("div", "split-review__heading");
+    heading.append(
+      element("h4", "", "Source segments"),
+      element("span", "split-review__origin", "TESLAMATE DETAILS"),
+    );
+    section.append(heading);
+
+    const warning = element("p", "split-review__warning", "Suggested totals are uncertain. Review every segment and enter the final kWh and total price yourself. This is a manual review only — nothing is automatically corrected or written.");
+    section.append(warning);
+
+    const sessions = Array.isArray(candidate.sessions) ? candidate.sessions : [];
+    if (!sessions.length) {
+      section.append(element("p", "split-review__empty", "No source segments were included. Refresh the preview before continuing."));
+      return section;
+    }
+
+    const list = element("ol", "split-session-list");
+    sessions.forEach((session, index) => {
+      const item = session && typeof session === "object" ? session : {};
+      const card = element("li", "split-session");
+      const top = element("div", "split-session__top");
+      const dateRange = `${dateLabel(item.start_date)} – ${dateLabel(item.end_date)}`;
+      top.append(element("strong", "split-session__dates", dateRange));
+      top.append(element("span", "split-session__number", `TESLAMATE · SEGMENT ${numberLabel(index + 1)}`));
+      card.append(top);
+
+      const fields = element("dl", "split-session__fields");
+      const energyUsed = sourceValue(item.charge_energy_used);
+      const energyAdded = sourceValue(item.charge_energy_added);
+      const cost = sourceValue(item.cost);
+      [
+        ["Address", sourceValue(item.address)],
+        ["Energy used", energyUsed === "Not provided" || energyUsed === "Not available" ? energyUsed : `${energyUsed} kWh`],
+        ["Energy added", energyAdded === "Not provided" || energyAdded === "Not available" ? energyAdded : `${energyAdded} kWh`],
+        ["Reported cost", cost],
+      ].forEach(([label, value]) => {
+        const row = element("div", "split-session__field");
+        row.append(element("dt", "", label), element("dd", "", value));
+        fields.append(row);
+      });
+      card.append(fields);
+      list.append(card);
+    });
+    section.append(list);
+    return section;
   }
 
   function renderTrailerPeriod(candidate) {
@@ -436,14 +561,16 @@
   }
 
   function renderCandidate(candidate) {
+    const manualCandidate = candidate.manual_review_eligible === true;
+    const manualReady = manualReviewAvailable(candidate);
     const statusEligible = candidate.status === "eligible_for_explicit_write";
     const costReady = hasCompleteCost(candidate);
     const ambiguousZero = candidate.cost_status === "ambiguous_zero";
     const energyReady = hasEnergyValue(candidate);
-    const eligible = statusEligible && costReady && energyReady;
+    const eligible = !manualCandidate && statusEligible && costReady && energyReady;
     const costBlocked = statusEligible && !costReady;
     const energyBlocked = statusEligible && costReady && !energyReady;
-    const blocked = candidate.status === "blocked" || costBlocked || energyBlocked;
+    const blocked = !manualCandidate && (candidate.status === "blocked" || costBlocked || energyBlocked);
     const kind = eligible ? "eligible" : blocked ? "blocked" : "review";
     const card = element("article", `candidate-card candidate-card--${kind}`);
     const body = element("div", "candidate-card__body");
@@ -456,21 +583,22 @@
       const suffix = ids.length > 3 ? ` + ${ids.length - 3}` : "";
       heading.append(element("p", "candidate-session", `${numberLabel(ids.length)} ${ids.length === 1 ? "session" : "sessions"} · ID ${shownIds}${suffix}`));
     }
-    const badgeLabel = ambiguousZero ? "Zero or unknown" : costBlocked ? "Costs unclear" : energyBlocked ? "Energy unavailable" : eligible ? "Ready to confirm" : blocked ? "Cannot be processed" : "Needs review";
+    const badgeLabel = manualCandidate ? "Manual review" : ambiguousZero ? "Zero or unknown" : costBlocked ? "Costs unclear" : energyBlocked ? "Energy unavailable" : eligible ? "Ready to confirm" : blocked ? "Cannot be processed" : "Needs review";
     const badge = element("span", `candidate-badge candidate-badge--${kind}`, badgeLabel);
     head.append(heading, badge);
     body.append(head);
 
     const metrics = element("dl", "candidate-metrics");
-    const attributes = Array.isArray(candidate.attributes) && candidate.attributes.length
-      ? candidate.attributes.map((attribute) => attribute === "trailer" ? "Trailer" : (tireNames[attribute] || attribute)).join(" · ")
-      : "—";
     appendMetric(metrics, "Odometer", candidate.odometer_km === undefined ? "—" : `${numberLabel(candidate.odometer_km)} km`);
     appendMetric(metrics, "Distance", candidate.trip_km === null || candidate.trip_km === undefined ? "—" : `${numberLabel(candidate.trip_km, 1)} km`);
-    appendMetric(metrics, "Energy used (est.)", hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : "—");
-    appendMetric(metrics, "Details", attributes, "metric--attributes");
+    appendMetric(metrics, manualCandidate ? "Suggested energy" : "Energy used (est.)", hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : manualCandidate ? "No suggestion" : "—");
+    appendMetric(metrics, "Driving style", drivingStyleLabel(candidate));
+    appendMetric(metrics, "Road types", streetTypesLabel(candidate));
+    appendMetric(metrics, "Details", otherAttributeLabel(candidate), "metric--attributes");
     body.append(metrics);
-    body.append(renderCost(candidate));
+    body.append(renderCost(candidate, manualCandidate));
+
+    if (manualCandidate) body.append(renderSplitSessions(candidate));
 
     if (candidate.status === "review_required") {
       body.append(element(
@@ -493,23 +621,30 @@
       body.append(list);
     }
 
-    if (eligible && candidate.candidate_id) {
+    if (manualReady || (eligible && candidate.candidate_id)) {
       const actions = element("div", "candidate-actions");
       const label = element("label", "candidate-confirm");
       const checkbox = document.createElement("input");
       checkbox.type = "checkbox";
       checkbox.addEventListener("change", updateWriteGates);
-      label.append(checkbox, element("span", "", "I have reviewed these details."));
-      const writeButton = element("button", "button button--write candidate-write", "Confirm entry");
+      label.append(checkbox, element("span", "", manualCandidate
+        ? "I checked each source segment and will enter the totals manually."
+        : "I have reviewed these details."));
+      const writeButton = element("button", "button button--write candidate-write", manualCandidate ? "Enter totals" : "Confirm entry");
       writeButton.type = "button";
       writeButton.dataset.candidateId = candidate.candidate_id;
+      writeButton.dataset.manualReview = String(manualCandidate);
       writeButton.disabled = true;
       writeButton.append(element("span", "", "↗"));
-      writeButton.addEventListener("click", () => openConfirmation(candidate));
+      writeButton.addEventListener("click", () => manualCandidate ? openManualReview(candidate) : openConfirmation(candidate));
       actions.append(label, writeButton);
       body.append(actions);
-      const note = element("p", "write-gate-note", "Enter your token to continue.");
+      const note = element("p", "write-gate-note", manualCandidate
+        ? "Check each source segment before entering your totals."
+        : "Enter your token to continue.");
       body.append(note);
+    } else if (manualCandidate) {
+      body.append(element("p", "candidate-cost-block-note", "Manual review is unavailable because the candidate is missing its write reference. Refresh the preview before continuing."));
     } else if (costBlocked) {
       body.append(element("p", "candidate-cost-block-note", ambiguousZero
         ? "This may be a free charge or an unknown cost; it cannot be confirmed as €0."
@@ -526,9 +661,13 @@
 
   function renderPreview(payload) {
     state.preview = payload;
+    if (confirmDialog.open && state.manualReviewMode && !state.writing) {
+      confirmDialog.close();
+      setAppMessage("The preview changed. Check the current split details and enter your totals again.", "info");
+    }
     const items = Array.isArray(payload?.items) ? payload.items : [];
     const ordered = items.slice().sort((a, b) => {
-      const rank = (item) => item.status === "eligible_for_explicit_write" ? 0 : item.status === "review_required" ? 1 : 2;
+      const rank = (item) => item.manual_review_eligible === true || item.status === "review_required" ? 1 : item.status === "eligible_for_explicit_write" ? 0 : 2;
       return rank(a) - rank(b);
     });
     renderAlerts(payload);
@@ -863,6 +1002,171 @@
     }
   }
 
+  function canWrite() {
+    return state.uiConfigResolved && (state.proxyManagedAuth || Boolean(state.token));
+  }
+
+  function exactManualNumber(value) {
+    return JSON.stringify(value);
+  }
+
+  function readManualValues() {
+    const quantityInput = el("manual-quantity");
+    const priceInput = el("manual-price");
+    if (!quantityInput || !priceInput) return null;
+    const quantityText = quantityInput.value.trim();
+    const priceTextValue = priceInput.value.trim();
+    const decimal = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+    if (!decimal.test(quantityText) || !decimal.test(priceTextValue)) return null;
+    const quantity = Number(quantityText);
+    const price = Number(priceTextValue);
+    if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(price) || price < 0) return null;
+    return { quantity_kwh: quantity, price };
+  }
+
+  function updateManualInputFeedback() {
+    const quantityInput = el("manual-quantity");
+    const priceInput = el("manual-price");
+    const status = el("manual-entry-status");
+    if (!quantityInput || !priceInput || !status) return;
+    const quantity = quantityInput.value.trim();
+    const price = priceInput.value.trim();
+    const decimal = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+    if (!quantity || !price) {
+      status.textContent = "Enter both values. Enter 0 explicitly if the total price was zero.";
+    } else if (!decimal.test(quantity) || !decimal.test(price)) {
+      status.textContent = "Use digits and a decimal point only; do not leave either value blank.";
+    } else if (!Number.isFinite(Number(quantity)) || Number(quantity) <= 0) {
+      status.textContent = "Energy used must be a finite number greater than 0.";
+    } else if (!Number.isFinite(Number(price)) || Number(price) < 0) {
+      status.textContent = "Total price must be a finite number of 0 or more.";
+    } else {
+      status.textContent = "Check the exact values on the next screen before writing.";
+    }
+    updateWriteGates();
+  }
+
+  function manualPriceLabel(candidate) {
+    const currency = candidate?.price_currency_verified === true ? currencyCode(candidate) : "";
+    return currency ? `Total price (${currency})` : "Total price";
+  }
+
+  function renderManualInputStage(candidate, initialValues = null) {
+    const summary = el("dialog-summary");
+    summary.replaceChildren();
+
+    const quantityLabel = element("label", "manual-field__label", "Total energy used (kWh)");
+    quantityLabel.htmlFor = "manual-quantity";
+    const quantityInput = document.createElement("input");
+    quantityInput.id = "manual-quantity";
+    quantityInput.name = "manual-quantity";
+    quantityInput.type = "text";
+    quantityInput.inputMode = "decimal";
+    quantityInput.autocomplete = "off";
+    quantityInput.spellcheck = false;
+    quantityInput.required = true;
+    quantityInput.setAttribute("aria-describedby", "manual-entry-status");
+    quantityInput.placeholder = "Enter kWh";
+    quantityInput.addEventListener("input", updateManualInputFeedback);
+
+    const priceLabel = element("label", "manual-field__label", manualPriceLabel(candidate));
+    priceLabel.htmlFor = "manual-price";
+    const priceInput = document.createElement("input");
+    priceInput.id = "manual-price";
+    priceInput.name = "manual-price";
+    priceInput.type = "text";
+    priceInput.inputMode = "decimal";
+    priceInput.autocomplete = "off";
+    priceInput.spellcheck = false;
+    priceInput.required = true;
+    priceInput.setAttribute("aria-describedby", "manual-entry-status");
+    priceInput.placeholder = "Enter total price";
+    priceInput.addEventListener("input", updateManualInputFeedback);
+
+    if (initialValues) {
+      quantityInput.value = exactManualNumber(initialValues.quantity_kwh);
+      priceInput.value = exactManualNumber(initialValues.price);
+    }
+
+    const quantityField = element("div", "manual-field");
+    quantityField.append(quantityLabel, quantityInput);
+    const priceField = element("div", "manual-field");
+    priceField.append(priceLabel, priceInput);
+    const fields = element("div", "manual-fields");
+    fields.append(quantityField, priceField);
+    summary.append(fields);
+
+    const note = element("p", "manual-currency-note", "Use the currency configured for this vehicle in Spritmonitor. A zero total price is allowed, but enter 0 yourself; blank values are never filled in automatically.");
+    summary.append(note);
+    const entryStatus = element("p", "manual-entry-status", "Enter both values. Enter 0 explicitly if the total price was zero.");
+    entryStatus.id = "manual-entry-status";
+    entryStatus.setAttribute("role", "status");
+    entryStatus.setAttribute("aria-live", "polite");
+    summary.append(entryStatus);
+
+    confirmCheck.checked = false;
+    dialogCheckLabel.hidden = true;
+    dialogEdit.hidden = true;
+    el("dialog-title").textContent = "Enter reviewed totals";
+    el("confirm-form").querySelector(".dialog-copy").textContent = "Check every TeslaMate source segment, then enter the final total yourself. Preview suggestions may be incomplete or incorrect.";
+    dialogSubmit.replaceChildren(document.createTextNode("Review values"));
+    dialogSubmit.append(element("span", "", "↗"));
+    updateWriteGates();
+    if (initialValues) updateManualInputFeedback();
+    quantityInput.focus();
+  }
+
+  function renderManualConfirmation(values, candidate) {
+    const summary = el("dialog-summary");
+    summary.replaceChildren();
+    const exact = [
+      ["Energy to send", `${exactManualNumber(values.quantity_kwh)} kWh`],
+      [manualPriceLabel(candidate), exactManualNumber(values.price)],
+      ["Driving style", drivingStyleLabel(candidate)],
+      ["Road types", streetTypesLabel(candidate)],
+    ];
+    exact.forEach(([label, value]) => {
+      const item = element("div", "dialog-summary-item");
+      item.append(element("span", "", label), element("strong", "manual-confirmed-value", value));
+      summary.append(item);
+    });
+    summary.append(element("p", "manual-confirmation-note", "These exact numbers will be sent. The energy and price below are not recalculated."));
+    el("dialog-title").textContent = "Confirm these totals?";
+    el("confirm-form").querySelector(".dialog-copy").textContent = "Review the exact values before allowing this manual entry to be sent to Spritmonitor.";
+    dialogCheckLabel.querySelector("span").textContent = "I confirm these exact values may be added to Spritmonitor.";
+    dialogCheckLabel.hidden = false;
+    dialogEdit.hidden = false;
+    confirmCheck.checked = false;
+    dialogSubmit.replaceChildren(document.createTextNode("Confirm and write "));
+    dialogSubmit.append(element("span", "", "↗"));
+    updateWriteGates();
+    confirmCheck.focus();
+  }
+
+  function openManualReview(candidate) {
+    if (!state.uiConfigResolved) {
+      setAppMessage("Access settings are still being checked. Try again in a moment.", "info");
+      return;
+    }
+    if (!state.proxyManagedAuth && !state.token) {
+      setAppMessage("Enter your API token first. It is never stored.", "error");
+      tokenInput.focus();
+      return;
+    }
+    const current = (Array.isArray(state.preview?.items) ? state.preview.items : []).find((item) =>
+      item?.candidate_id === candidate.candidate_id && item?.write_fingerprint === candidate.write_fingerprint,
+    );
+    if (!current || !manualReviewAvailable(current)) {
+      setAppMessage("This split review is out of date or missing source details. Refresh the preview and check it again.", "error");
+      return;
+    }
+    state.selectedCandidate = current;
+    state.manualReviewMode = true;
+    state.manualValues = null;
+    confirmDialog.showModal();
+    renderManualInputStage(current);
+  }
+
   function openConfirmation(candidate) {
     if (!state.uiConfigResolved) {
       setAppMessage("Access settings are still being checked. Try again in a moment.", "info");
@@ -882,7 +1186,16 @@
       return;
     }
     state.selectedCandidate = candidate;
+    state.manualReviewMode = false;
+    state.manualValues = null;
     confirmCheck.checked = false;
+    dialogCheckLabel.hidden = false;
+    dialogEdit.hidden = true;
+    el("dialog-title").textContent = "Add this session?";
+    el("confirm-form").querySelector(".dialog-copy").textContent = "Review the details below. This entry is sent to Spritmonitor only after you confirm.";
+    dialogCheckLabel.querySelector("span").textContent = "I confirm that this entry may be added to Spritmonitor.";
+    dialogSubmit.replaceChildren(document.createTextNode("Confirm and write "));
+    dialogSubmit.append(element("span", "", "↗"));
     const summary = el("dialog-summary");
     summary.replaceChildren();
     const fields = [
@@ -891,6 +1204,8 @@
       ["Distance", candidate.trip_km === null || candidate.trip_km === undefined ? "—" : `${numberLabel(candidate.trip_km, 1)} km`],
       ["Energy used (est.)", hasEnergyValue(candidate) ? `${numberLabel(candidate.quantity_kwh, 3)} kWh` : "—"],
       ["Total charging cost", costPresentation(candidate).value],
+      ["Driving style", drivingStyleLabel(candidate)],
+      ["Road types", streetTypesLabel(candidate)],
     ];
     fields.forEach(([label, value]) => {
       const item = element("div", "dialog-summary-item");
@@ -905,14 +1220,52 @@
   async function writeCandidate(event) {
     event.preventDefault();
     const candidate = state.selectedCandidate;
-    if (!candidate || !state.uiConfigResolved || (!state.proxyManagedAuth && !state.token) || !hasCompleteCost(candidate) || !hasEnergyValue(candidate) || !confirmCheck.checked || state.writing) return;
+    if (!candidate || !canWrite() || state.writing) return;
+
+    if (state.manualReviewMode && state.manualValues === null) {
+      if (!manualReviewAvailable(candidate)) {
+        setAppMessage("This split review is missing its source details or write reference. Refresh the preview before continuing.", "error");
+        return;
+      }
+      const enteredValues = readManualValues();
+      if (!enteredValues) {
+        updateManualInputFeedback();
+        return;
+      }
+      state.manualValues = Object.freeze({
+        quantity_kwh: enteredValues.quantity_kwh,
+        price: enteredValues.price,
+      });
+      renderManualConfirmation(state.manualValues, candidate);
+      return;
+    }
+
+    if (state.manualReviewMode) {
+      if (!manualReviewAvailable(candidate) || !state.manualValues || !confirmCheck.checked) return;
+    } else if (!hasCompleteCost(candidate) || !hasEnergyValue(candidate) || !confirmCheck.checked) {
+      return;
+    }
+
+    const manualValues = state.manualReviewMode ? state.manualValues : null;
+    const body = {
+      candidate_id: candidate.candidate_id,
+      fingerprint: candidate.write_fingerprint,
+      confirm: true,
+    };
+    if (manualValues) {
+      body.manual_values = {
+        quantity_kwh: manualValues.quantity_kwh,
+        price: manualValues.price,
+        confirmed: true,
+      };
+    }
     state.writing = true;
     dialogSubmit.replaceChildren(document.createTextNode("Writing…"));
     updateWriteGates();
     try {
       const result = await request("/api/v1/write", {
         method: "POST",
-        body: JSON.stringify({ candidate_id: candidate.candidate_id, fingerprint: candidate.write_fingerprint, confirm: true }),
+        body: JSON.stringify(body),
       });
       confirmDialog.close();
       const succeeded = result?.status === "succeeded";
@@ -930,6 +1283,13 @@
     } finally {
       state.writing = false;
       state.selectedCandidate = null;
+      state.manualReviewMode = false;
+      state.manualValues = null;
+      dialogCheckLabel.hidden = false;
+      dialogCheckLabel.querySelector("span").textContent = "I confirm that this entry may be added to Spritmonitor.";
+      dialogEdit.hidden = true;
+      el("dialog-title").textContent = "Add this session?";
+      el("confirm-form").querySelector(".dialog-copy").textContent = "Review the details below. This entry is sent to Spritmonitor only after you confirm.";
       dialogSubmit.replaceChildren(document.createTextNode("Confirm and write "));
       dialogSubmit.append(element("span", "", "↗"));
       confirmCheck.checked = false;
@@ -957,10 +1317,21 @@
   el("trailer-form").addEventListener("submit", saveTrailerDay);
   el("confirm-form").addEventListener("submit", writeCandidate);
   confirmCheck.addEventListener("change", updateWriteGates);
+  dialogEdit.addEventListener("click", () => {
+    if (!state.manualReviewMode || !state.manualValues || !state.selectedCandidate || state.writing) return;
+    const values = state.manualValues;
+    state.manualValues = null;
+    renderManualInputStage(state.selectedCandidate, values);
+  });
   el("dialog-close").addEventListener("click", () => confirmDialog.close());
   el("dialog-cancel").addEventListener("click", () => confirmDialog.close());
   confirmDialog.addEventListener("close", () => {
-    if (!state.writing) state.selectedCandidate = null;
+    if (!state.writing) {
+      state.selectedCandidate = null;
+      state.manualReviewMode = false;
+      state.manualValues = null;
+      updateWriteGates();
+    }
   });
 
   // The API token exists only in this page's memory; clear it when leaving the document.

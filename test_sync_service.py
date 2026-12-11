@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, timedelta
 from dataclasses import replace
 import sqlite3
 import secrets
@@ -26,8 +26,14 @@ def settings(tmp_path):
 DEFAULT_USED_ENERGY = object()
 
 
-def charge(identifier, start, odo, energy, end="2026-05-01T11:00:00+02:00", cost="10.00",
+def charge(identifier, start, odo, energy, end=None, cost="10.00",
            energy_used=DEFAULT_USED_ENERGY):
+    if end is None:
+        try:
+            parsed_start = datetime.fromisoformat(start.replace("Z", "+00:00"))
+            end = (parsed_start + timedelta(hours=2)).isoformat()
+        except (AttributeError, ValueError):
+            end = "2026-05-01T11:00:00+02:00"
     return {"charge_id": identifier, "start_date": start, "end_date": end,
             "odometer": odo, "charge_energy_added": energy,
             "charge_energy_used": energy if energy_used is DEFAULT_USED_ENERGY else energy_used, "cost": cost}
@@ -42,6 +48,115 @@ def test_groups_same_kilometer_and_sums_kwh(tmp_path):
     assert result[0]["quantity_kwh"] == 12.5
     assert result[0]["energy_used_status"] == "valid"
     assert result[0]["charge_ids"] == ["10", "11"]
+
+
+def test_preview_uses_timezone_local_end_date_for_overnight_session(tmp_path):
+    cfg = replace(settings(tmp_path), timezone="America/New_York")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    tm = FakeTeslaMate([charge(
+        1, "2026-05-01T23:30:00-04:00", 50000, 10,
+        end="2026-05-02T00:30:00-04:00",
+    )])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, tm, sm).preview()["items"][0]
+
+    assert item["date"] == item["end_date"] == "2026-05-02"
+    assert item["start_date"] == "2026-05-01"
+    assert item["start_dates"] == ["2026-05-01"]
+    assert item["end_dates"] == ["2026-05-02"]
+    assert item["trailer_period"]["end_inclusive"] == "2026-05-02"
+    assert item["multi_day_group"] is False
+
+
+def test_preview_end_date_conversion_is_timezone_aware_across_dst(tmp_path):
+    cfg = replace(settings(tmp_path), timezone="America/New_York")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    tm = FakeTeslaMate([charge(
+        1, "2026-03-08T01:30:00-05:00", 50000, 10,
+        end="2026-03-09T04:30:00Z",
+    )])
+    sm = FakeSpritmonitor([{"id": 8, "date": "07.03.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, tm, sm).preview()["items"][0]
+
+    # 04:30 UTC is 00:30 EDT after the spring-forward transition.
+    assert item["start_date"] == "2026-03-08"
+    assert item["end_date"] == item["date"] == "2026-03-09"
+    assert item["trailer_period"]["end_inclusive"] == "2026-03-09"
+
+
+def test_fall_back_dst_repeated_hour_uses_instants_for_charge_order(tmp_path):
+    cfg = replace(settings(tmp_path), timezone="America/New_York")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    # The local clock ends earlier, but the -05:00 end instant is 45 minutes later.
+    tm = FakeTeslaMate([charge(
+        1, "2026-11-01T01:30:00-04:00", 50000, 10,
+        end="2026-11-01T01:15:00-05:00",
+    )])
+    sm = FakeSpritmonitor([{"id": 8, "date": "31.10.2026", "odometer": 49900}])
+
+    item = Synchronizer(cfg, store, tm, sm).preview()["items"][0]
+
+    assert item["start_date"] == item["end_date"] == item["date"] == "2026-11-01"
+    assert item["status"] == "eligible_for_explicit_write"
+
+
+def test_multisession_cross_day_group_uses_last_end_and_requires_manual_confirmation(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), True)
+    store.set_trailer_day(date(2026, 5, 2), False)
+    tm = FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 8,
+               end="2026-05-01T10:00:00+02:00"),
+        charge(2, "2026-05-02T09:00:00+02:00", 50000, 9,
+               end="2026-05-02T10:00:00+02:00"),
+    ])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+
+    item = sync.preview()["items"][0]
+    assert item["start_date"] == "2026-05-01"
+    assert item["end_date"] == item["date"] == "2026-05-02"
+    assert item["multi_day_group"] is True
+    assert item["multi_day_tire_consistent"] is True
+    assert item["manual_review_eligible"] is True
+    assert "multi_session_date_span" in item["manual_review_reasons"]
+    assert item["trailer_period"]["days_checked"] == ["2026-05-01", "2026-05-02"]
+    assert item["trailer"] is True
+
+    sync.write(item["candidate_id"], item["write_fingerprint"], True, {
+        "quantity_kwh": 12.25, "price": 9.5, "confirmed": True,
+    })
+    assert sm.writes[0]["date"] == "02.05.2026"
+
+
+def test_multisession_cross_day_group_with_tire_change_is_not_manual_write_eligible(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_tire(date(2026, 5, 2), "summertires")
+    tm = FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 8,
+               end="2026-05-01T10:00:00+02:00"),
+        charge(2, "2026-05-02T09:00:00+02:00", 50000, 9,
+               end="2026-05-02T10:00:00+02:00"),
+    ])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+
+    item = sync.preview()["items"][0]
+    assert item["manual_review_eligible"] is False
+    with pytest.raises(UnsafeWrite, match="manual review values"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True, {
+            "quantity_kwh": 12.25, "price": 9.5, "confirmed": True,
+        })
+    assert sm.writes == []
 
 
 def test_grouped_quantity_uses_charge_energy_used_only():
@@ -118,6 +233,172 @@ def test_multi_session_groups_are_review_only_and_warn_of_possible_overlap(tmp_p
     with pytest.raises(UnsafeWrite, match="multiple TeslaMate sessions"):
         sync.write(item["candidate_id"], item["write_fingerprint"], True)
     assert sm.writes == []
+
+
+def test_manual_values_can_write_uncertain_multisession_group_with_exact_user_values(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    rows = [
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 30, energy_used=11),
+        charge(2, "2026-05-01T10:00:00+02:00", 50000, 40, energy_used=12),
+    ]
+    rows[0]["address"] = "Home"
+    rows[1]["address"] = "Home"
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate(rows), sm)
+
+    item = sync.preview()["items"][0]
+    assert item["manual_review_eligible"] is True
+    assert item["manual_review_reasons"] == ["multi_session_overlap"]
+    assert item["sessions"][0] == {
+        "charge_id": "1", "start_date": "2026-05-01T09:00:00+02:00",
+        "end_date": "2026-05-01T11:00:00+02:00", "address": "Home",
+        "charge_energy_used": 11, "charge_energy_added": 30, "cost": "10.00",
+        "energy_used_uncertain": False, "cost_uncertain": False, "overlap_uncertain": True,
+    }
+
+    result = sync.write(item["candidate_id"], item["write_fingerprint"], True, {
+        "quantity_kwh": 19.375, "price": 7.25, "confirmed": True,
+    })
+
+    sent = sm.writes[0]
+    assert sent["quantity"] == "19.375"
+    assert sent["price"] == "7.25"
+    assert result["manual_values"] == {"quantity_kwh": "19.375", "price": "7.25"}
+    assert store.write_status(item["candidate_id"])["status"] == "succeeded"
+
+
+def test_manual_values_accept_explicit_zero_cost_and_incomplete_energy(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10,
+                              energy_used=None, cost="0")])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+    assert item["manual_review_eligible"] is True
+    assert set(item["manual_review_reasons"]) == {"energy_incomplete_or_invalid", "cost_incomplete_or_invalid"}
+    assert item["sessions"][0]["energy_used_uncertain"] is True
+    assert item["sessions"][0]["cost_uncertain"] is True
+
+    sync.write(item["candidate_id"], item["write_fingerprint"], True, {
+        "quantity_kwh": 8.5, "price": 0, "confirmed": True,
+    })
+    assert sm.writes[0]["quantity"] == "8.5"
+    assert sm.writes[0]["price"] == "0"
+
+
+@pytest.mark.parametrize("manual_values", [
+    {"quantity_kwh": 0, "price": 1, "confirmed": True},
+    {"quantity_kwh": -1, "price": 1, "confirmed": True},
+    {"quantity_kwh": 1, "price": -1, "confirmed": True},
+    {"quantity_kwh": float("nan"), "price": 1, "confirmed": True},
+    {"quantity_kwh": 1, "price": 1, "confirmed": False},
+    {"quantity_kwh": "1", "price": 1, "confirmed": True},
+])
+def test_manual_values_invalid_inputs_are_rejected_without_write(tmp_path, manual_values):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10,
+                              energy_used=None)])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+
+    with pytest.raises(UnsafeWrite):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True, manual_values)
+    assert sm.writes == []
+    assert store.write_status(item["candidate_id"]) is None
+
+
+def test_manual_values_cannot_bypass_duplicate_or_other_unsafe_gates(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10,
+                              energy_used=None)])
+    # Exact date/odometer collision is a hard duplicate safety gate.
+    sm = FakeSpritmonitor([{"id": 8, "date": "01.05.2026", "odometer": 50000}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+    assert item["manual_review_eligible"] is False
+    with pytest.raises(UnsafeWrite, match="manual review values"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True, {
+            "quantity_kwh": 8, "price": 2, "confirmed": True,
+        })
+    assert sm.writes == []
+
+
+def test_manual_write_rejects_stale_group_fingerprint(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+        charge(2, "2026-05-01T10:00:00+02:00", 50000, 11),
+    ])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+    tm.rows[1]["address"] = "Changed after preview"
+
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True, {
+            "quantity_kwh": 15, "price": 9, "confirmed": True,
+        })
+    assert sm.writes == []
+    assert store.write_status(item["candidate_id"]) is None
+
+
+def test_manual_candidate_with_failed_mutation_is_locked_without_retry(tmp_path):
+    cfg = settings(tmp_path)
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    tm = FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+        charge(2, "2026-05-01T10:00:00+02:00", 50000, 11),
+    ])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}], fail=True)
+    sync = Synchronizer(cfg, store, tm, sm)
+    item = sync.preview()["items"][0]
+    values = {"quantity_kwh": 12, "price": 4, "confirmed": True}
+
+    with pytest.raises(SyncError, match="outcome is uncertain"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True, values)
+    with pytest.raises(UnsafeWrite, match="already been attempted"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True, values)
+    assert len(sm.writes) == 1
+
+
+def test_preview_and_write_block_unverified_or_mile_spritmonitor_distance_unit(tmp_path):
+    for unit in ("mi", None, "yards", []):
+        cfg = settings(tmp_path)
+        store = StateStore(cfg.database_path)
+        store.set_tire(date(2026, 1, 1), "wintertires")
+        store.set_trailer_day(date(2026, 5, 1), False)
+        tm = FakeTeslaMate([
+            charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+            charge(2, "2026-05-01T10:00:00+02:00", 50000, 11),
+        ])
+        sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}],
+                              vehicles=[{"id": 2, "tripunit": unit}])
+        sync = Synchronizer(cfg, store, tm, sm)
+        item = sync.preview()["items"][0]
+        assert item["manual_review_eligible"] is False
+        with pytest.raises(UnsafeWrite, match="manual review values"):
+            sync.write(item["candidate_id"], item["write_fingerprint"], True, {
+                "quantity_kwh": 15, "price": 9, "confirmed": True,
+            })
+        assert sm.writes == []
 
 
 def test_same_kilometer_group_sums_all_costs_exactly_with_decimal():
@@ -253,6 +534,77 @@ def test_preview_cost_is_sent_as_total_price_with_explicit_currency_and_kwh_fiel
     assert sent["price"] == "10.00"
     assert sent["pricetype"] == 0
     assert sent["currencyid"] == 0
+    assert "drivingstyle" not in sent
+    assert "streets" not in sent
+
+
+def test_optional_new_entry_driving_and_streets_defaults_are_previewed_and_sent(tmp_path):
+    cfg = replace(settings(tmp_path), default_driving_style="slow", default_streets="autobahn,city")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+    ]), sm)
+
+    preview = sync.preview()
+    item = preview["items"][0]
+    assert preview["write_defaults"] == {"drivingstyle": "slow", "streets": "autobahn,city"}
+    assert item["write_defaults"] == preview["write_defaults"]
+
+    sync.write(item["candidate_id"], item["write_fingerprint"], True)
+
+    assert sm.writes[0]["drivingstyle"] == "slow"
+    assert sm.writes[0]["streets"] == "autobahn,city"
+
+
+def test_changed_optional_defaults_invalidate_old_preview_fingerprint(tmp_path):
+    cfg = replace(settings(tmp_path), default_driving_style="slow", default_streets="autobahn,city")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "allyeartires")
+    store.set_trailer_day(date(2026, 5, 1), False)
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, FakeTeslaMate([
+        charge(1, "2026-05-01T09:00:00+02:00", 50000, 10),
+    ]), sm)
+    item = sync.preview()["items"][0]
+    sync.settings = replace(cfg, default_driving_style="normal")
+
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(item["candidate_id"], item["write_fingerprint"], True)
+    assert sm.writes == []
+    assert store.write_status(item["candidate_id"]) is None
+
+
+def test_optional_defaults_load_from_environment(monkeypatch):
+    monkeypatch.setenv("DEFAULT_DRIVING_STYLE", "slow")
+    monkeypatch.setenv("DEFAULT_STREETS", "autobahn,city")
+
+    cfg = Settings.from_env()
+
+    assert cfg.default_driving_style == "slow"
+    assert cfg.default_streets == "autobahn,city"
+
+
+@pytest.mark.parametrize(("driving_style", "streets"), [
+    ("moderate", ""),
+    ("", "motorway,city"),
+    ("", "city,unknown"),
+    ("", "city,,autobahn"),
+    ("", "city,city"),
+])
+def test_invalid_optional_defaults_fail_closed_before_preview_or_write(tmp_path, driving_style, streets):
+    cfg = replace(settings(tmp_path), default_driving_style=driving_style, default_streets=streets)
+    tm = FakeTeslaMate([charge(1, "2026-05-01T09:00:00+02:00", 50000, 10)])
+    sm = FakeSpritmonitor()
+    sync = Synchronizer(cfg, StateStore(cfg.database_path), tm, sm)
+
+    with pytest.raises(SyncError, match="DEFAULT_"):
+        sync.preview()
+    with pytest.raises(SyncError, match="DEFAULT_"):
+        sync.write("a" * 24, "b" * 64, True)
+    assert sm.writes == []
 
 
 def test_ambiguous_zero_cost_blocks_write_without_claiming_free_or_missing(tmp_path):
@@ -570,6 +922,26 @@ def test_write_rejects_changed_preview_content_without_network_write(tmp_path):
     assert store.write_status(confirmed["candidate_id"]) is None
 
 
+def test_write_rejects_changed_timezone_local_end_date_after_preview(tmp_path):
+    cfg = replace(settings(tmp_path), timezone="Europe/Berlin")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    tm = FakeTeslaMate([charge(
+        1, "2026-05-01T23:30:00+02:00", 50000, 10,
+        end="2026-05-01T23:50:00+02:00",
+    )])
+    sm = FakeSpritmonitor([{"id": 8, "date": "30.04.2026", "odometer": 49900}])
+    sync = Synchronizer(cfg, store, tm, sm)
+    confirmed = sync.preview()["items"][0]
+    assert confirmed["date"] == "2026-05-01"
+    tm.rows[0]["end_date"] = "2026-05-02T00:30:00+02:00"
+
+    with pytest.raises(UnsafeWrite, match="preview content changed"):
+        sync.write(confirmed["candidate_id"], confirmed["write_fingerprint"], True)
+    assert sm.writes == []
+    assert store.write_status(confirmed["candidate_id"]) is None
+
+
 def test_write_fingerprint_changes_when_cost_changes(tmp_path):
     cfg = settings(tmp_path)
     store = StateStore(cfg.database_path)
@@ -832,7 +1204,9 @@ def test_reconciliation_unique_date_km_is_only_a_possible_match_and_read_only(tm
         "attributes": "wintertires",
     }
     assert item["teslamate"] == {
-        "date": "2026-05-01", "odometer_km": 50000, "quantity_kwh": 10.0,
+        "date": "2026-05-01", "start_date": "2026-05-01", "end_date": "2026-05-01",
+        "start_dates": ["2026-05-01"], "end_dates": ["2026-05-01"],
+        "odometer_km": 50000, "quantity_kwh": 10.0,
         "price": 10.0, "price_currency": "EUR", "charge_ids": ["1"],
     }
     assert any(d["field"] == "attributes" and "not compared" in d["interpretation"]
@@ -868,8 +1242,51 @@ def test_reconciliation_multi_day_same_kilometer_group_is_ambiguous():
 
     item = result["items"][0]
     assert item["status"] == "ambiguous"
-    assert item["teslamate"]["date"] == "2026-05-01"
+    assert item["teslamate"]["date"] == "2026-05-02"
+    assert item["teslamate"]["start_dates"] == ["2026-05-01", "2026-05-02"]
+    assert item["teslamate"]["end_dates"] == ["2026-05-01", "2026-05-02"]
     assert "spans multiple dates" in " ".join(item["reasons"])
+
+
+def test_reconciliation_matches_start_or_end_date_but_marks_cross_date_records_duplicate():
+    row = charge(1, "2026-05-01T23:30:00+02:00", 50000, 10,
+                 end="2026-05-02T00:30:00+02:00", cost="10.00")
+    start_record = {"id": 8, "date": "01.05.2026", "odometer": 50000,
+                    "quantity": 10, "quantityunitid": 5, "cost": 10, "currencyid": 0}
+    end_record = {**start_record, "id": 9, "date": "02.05.2026"}
+
+    start_match = build_reconciliation(
+        [row], [start_record], "Europe/Berlin", "km", True, 0, "EUR", "km",
+    )["items"][0]
+    assert start_match["status"] == "matched"
+    assert start_match["teslamate"]["date"] == "2026-05-02"
+    assert start_match["teslamate"]["start_dates"] == ["2026-05-01"]
+    assert start_match["teslamate"]["end_dates"] == ["2026-05-02"]
+    assert "only a possible match" in " ".join(start_match["reasons"])
+
+    duplicate_matches = build_reconciliation(
+        [row], [start_record, end_record], "Europe/Berlin", "km", True, 0, "EUR", "km",
+    )["items"]
+    assert [item["status"] for item in duplicate_matches] == ["ambiguous", "ambiguous"]
+    assert all("multiple Spritmonitor records" in " ".join(item["reasons"])
+               for item in duplicate_matches)
+
+
+def test_start_date_collision_remains_a_hard_preview_duplicate_gate(tmp_path):
+    cfg = replace(settings(tmp_path), timezone="Europe/Berlin")
+    store = StateStore(cfg.database_path)
+    store.set_tire(date(2026, 1, 1), "wintertires")
+    tm = FakeTeslaMate([charge(
+        1, "2026-05-01T23:30:00+02:00", 50000, 10,
+        end="2026-05-02T00:30:00+02:00",
+    )])
+    sm = FakeSpritmonitor([{"id": 8, "date": "01.05.2026", "odometer": 49950}])
+
+    item = Synchronizer(cfg, store, tm, sm).preview()["items"][0]
+
+    assert item["date"] == "2026-05-02"
+    assert any("possible duplicate matches" in reason for reason in item["reasons"])
+    assert item["manual_review_eligible"] is False
 
 
 def test_reconciliation_compares_cost_only_when_existing_currency_id_matches_verified_currency():

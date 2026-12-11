@@ -10,7 +10,7 @@ import os
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone as datetime_timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Protocol
@@ -120,6 +120,8 @@ class Settings:
     sync_api_token: str
     timezone: str
     database_path: str
+    default_driving_style: str = ""
+    default_streets: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -141,9 +143,12 @@ class Settings:
             sync_api_token=os.getenv("SYNC_API_TOKEN", ""),
             timezone=os.getenv("LOCAL_TIMEZONE", "UTC"),
             database_path=os.getenv("DATABASE_PATH", "/data/sync.sqlite3"),
+            default_driving_style=os.getenv("DEFAULT_DRIVING_STYLE", "").strip(),
+            default_streets=os.getenv("DEFAULT_STREETS", "").strip(),
         )
 
     def validate_read(self) -> None:
+        _configured_spritmonitor_defaults(self.default_driving_style, self.default_streets)
         if not self.teslamate_url:
             raise SyncError("TESLAMATE_API_URL is required")
         if self.teslamate_car_id is None:
@@ -169,6 +174,24 @@ class Settings:
             raise SyncError("Writes are disabled until SYNC_API_TOKEN is configured")
         if len(self.sync_api_token) < 32:
             raise SyncError("SYNC_API_TOKEN must be at least 32 characters")
+
+
+def _configured_spritmonitor_defaults(driving_style: str, streets: str) -> dict[str, str]:
+    """Validate optional per-installation defaults and return exact API enum values."""
+    if not isinstance(driving_style, str) or driving_style not in {"", "slow", "normal", "fast"}:
+        raise SyncError("DEFAULT_DRIVING_STYLE must be empty or one of: slow, normal, fast")
+    if not isinstance(streets, str):
+        raise SyncError("DEFAULT_STREETS must be empty or a comma-separated list of: city, autobahn, land")
+    tokens = [value.strip() for value in streets.split(",")] if streets.strip() else []
+    allowed_streets = {"city", "autobahn", "land"}
+    if any(not value or value not in allowed_streets for value in tokens) or len(set(tokens)) != len(tokens):
+        raise SyncError("DEFAULT_STREETS must contain unique values from: city, autobahn, land")
+    result: dict[str, str] = {}
+    if driving_style:
+        result["drivingstyle"] = driving_style
+    if tokens:
+        result["streets"] = ",".join(tokens)
+    return result
 
 
 class TeslaMateApi:
@@ -482,17 +505,19 @@ def _currency_name_matches(currency_code: str, api_name: Any) -> bool:
     return code == "EUR" and name in {"EURO", "EUROS", "EURO EUR", "EUR EURO"}
 
 
-def _charge_date(charge: dict[str, Any], timezone: ZoneInfo) -> date | None:
-    value = charge.get("start_date")
+def _charge_datetime(value: Any, timezone: ZoneInfo) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if dt.tzinfo is not None:
-            dt = dt.astimezone(timezone)
-        return dt.date()
+        return dt.astimezone(timezone) if dt.tzinfo is not None else dt.replace(tzinfo=timezone)
     except ValueError:
         return None
+
+
+def _charge_date(charge: dict[str, Any], timezone: ZoneInfo) -> date | None:
+    dt = _charge_datetime(charge.get("start_date"), timezone)
+    return dt.date() if dt is not None else None
 
 
 def _fueling_date(fueling: dict[str, Any]) -> date | None:
@@ -552,7 +577,7 @@ def _verified_spritmonitor_distance_unit(sm: SpritmonitorClient, vehicle_id: int
     if len(matches) != 1:
         return None
     distance_unit = matches[0].get("tripunit")
-    return distance_unit if distance_unit in {"km", "mi"} else None
+    return distance_unit if isinstance(distance_unit, str) and distance_unit in {"km", "mi"} else None
 
 
 def _reconciliation_item(fueling: dict[str, Any], group: dict[str, Any] | None,
@@ -574,6 +599,10 @@ def _reconciliation_item(fueling: dict[str, Any], group: dict[str, Any] | None,
     if group is not None:
         teslamate = {
             "date": group.get("date"),
+            "start_date": group.get("start_date"),
+            "end_date": group.get("end_date", group.get("date")),
+            "start_dates": group.get("start_dates", []),
+            "end_dates": group.get("end_dates", []),
             "odometer_km": group.get("odometer_km"),
             "quantity_kwh": group.get("quantity_kwh"),
             "price": group.get("price"),
@@ -582,11 +611,15 @@ def _reconciliation_item(fueling: dict[str, Any], group: dict[str, Any] | None,
         }
 
         old_day = _fueling_date(fueling)
-        group_days = set(group.get("dates", []))
+        group_days = set(group.get("start_dates", [])) | set(group.get("end_dates", []))
+        if not group_days:
+            group_days = set(group.get("dates", []))
         if old_day is not None and old_day.isoformat() not in group_days:
             differences.append({
                 "field": "date", "existing": old_day.isoformat(), "source": group.get("date"),
-                "interpretation": "dates differ; dates are compared exactly",
+                "source_start_dates": sorted(group.get("start_dates", [])),
+                "source_end_dates": sorted(group.get("end_dates", [])),
+                "interpretation": "date matches any exact session start/end date; the proposed record date is the last session end date",
             })
 
         old_odo = _reconciliation_number(fueling.get("odometer"))
@@ -684,7 +717,10 @@ def build_reconciliation(charges: list[dict[str, Any]], fuelings: list[dict[str,
     # Index every actual charge date only when the Spritmonitor vehicle explicitly reports km.
     by_identity: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for group in usable_groups if distance_unit_verified else []:
-        for day in group.get("dates", [group["date"]]):
+        candidate_days = set(group.get("start_dates", [])) | set(group.get("end_dates", []))
+        if not candidate_days:
+            candidate_days = set(group.get("dates", [group["date"]]))
+        for day in candidate_days:
             by_identity.setdefault((day, group["odometer_km"]), []).append(group)
 
     record_matches: list[list[dict[str, Any]]] = []
@@ -702,6 +738,13 @@ def build_reconciliation(charges: list[dict[str, Any]], fuelings: list[dict[str,
             identity = (day.isoformat(), rounded)
             records_by_identity[identity] = records_by_identity.get(identity, 0) + 1
         record_matches.append(by_identity.get(identity, []) if identity else [])
+
+    records_by_group: dict[str, int] = {}
+    for candidates in record_matches:
+        if len(candidates) == 1:
+            candidate_group_id = candidates[0].get("candidate_id")
+            if candidate_group_id:
+                records_by_group[candidate_group_id] = records_by_group.get(candidate_group_id, 0) + 1
 
     matched_group_ids: set[str] = set()
     items: list[dict[str, Any]] = []
@@ -733,6 +776,9 @@ def build_reconciliation(charges: list[dict[str, Any]], fuelings: list[dict[str,
         duplicate_id = (fueling.get("id") is not None
                         and records_by_id.get(str(fueling["id"]), 0) > 1)
         duplicate_identity = bool(identity and records_by_identity.get(identity, 0) > 1)
+        duplicate_group_records = bool(
+            group and records_by_group.get(group.get("candidate_id"), 0) > 1
+        )
         if duplicate_id:
             reasons.append("multiple Spritmonitor records share this record ID")
         if duplicate_identity and not record_matches[index]:
@@ -743,9 +789,9 @@ def build_reconciliation(charges: list[dict[str, Any]], fuelings: list[dict[str,
         elif group is None and not missing and distance_unit_verified:
             reasons.append("no TeslaMate completed-session group has this exact date and rounded kilometre")
         elif group is not None:
-            duplicate_sm = duplicate_identity
+            duplicate_sm = duplicate_identity or duplicate_group_records
             if duplicate_sm:
-                reasons.append("multiple Spritmonitor records share this date and rounded kilometre")
+                reasons.append("multiple Spritmonitor records share this TeslaMate start/end date and rounded kilometre")
             if group.get("multi_session_group"):
                 reasons.append("TeslaMate group contains multiple sessions; overlap/double counting cannot be excluded")
             if group.get("multi_day_group"):
@@ -796,7 +842,7 @@ def build_reconciliation(charges: list[dict[str, Any]], fuelings: list[dict[str,
     warnings = [
         "TeslaMate charge_energy_used is an estimate, not a physical meter measurement; the inspected API can use charge_energy_added as a fallback and does not expose which input supplied the value.",
         "A unique exact date plus rounded-kilometre match is only a possible record match, not proof of identity.",
-        "Date matching is exact; odometer matching rounds to whole km using ROUND_HALF_UP. Quantity tolerance is 0.05 kWh and cost tolerance is 0.01 currency units.",
+        "Date matching is exact against TeslaMate session start or end dates; the proposed record date is the timezone-local end date of the chronologically last session. Odometer matching rounds to whole km using ROUND_HALF_UP. Quantity tolerance is 0.05 kWh and cost tolerance is 0.01 currency units.",
         "Tire and trailer attributes are not inferred or treated as errors when historical attribution is unknown.",
     ]
     if length_unit == "mi":
@@ -837,13 +883,18 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
     invalid: list[dict[str, Any]] = []
     for charge in charges:
         odometer = _as_number(charge.get("odometer"))
-        day = _charge_date(charge, timezone)
-        if odometer is None or odometer <= 0 or day is None or charge.get("charge_id") is None:
-            invalid.append({"charge_id": charge.get("charge_id"), "reason": "missing or invalid charge ID, date, or odometer"})
+        start_datetime = _charge_datetime(charge.get("start_date"), timezone)
+        end_datetime = _charge_datetime(charge.get("end_date"), timezone)
+        if odometer is None or odometer <= 0 or start_datetime is None or charge.get("charge_id") is None:
+            invalid.append({"charge_id": charge.get("charge_id"), "reason": "missing or invalid charge ID, start date, or odometer"})
             continue
-        if charge.get("end_date") in (None, ""):
-            invalid.append({"charge_id": charge.get("charge_id"), "reason": "charge has not completed"})
+        if end_datetime is None:
+            invalid.append({"charge_id": charge.get("charge_id"), "reason": "charge has not completed or has an invalid end date"})
             continue
+        if end_datetime.astimezone(datetime_timezone.utc) < start_datetime.astimezone(datetime_timezone.utc):
+            invalid.append({"charge_id": charge.get("charge_id"), "reason": "charge end date is before its start date"})
+            continue
+        day = start_datetime.date()
         unit = str(charge.get("units", {}).get("unit_of_length", "km")).lower() if isinstance(charge.get("units"), dict) else "km"
         # The official charges response carries units at the envelope level. An optional caller
         # may stamp this per charge; conversion is otherwise handled by build_preview().
@@ -879,8 +930,18 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
 
     groups = []
     for km, entries in sorted(grouped.items()):
-        entries.sort(key=lambda item: (item[1], str(item[0].get("start_date", "")), str(item[0].get("charge_id", ""))))
-        dates = sorted({day.isoformat() for _, day, _, _, _, _ in entries})
+        entries.sort(key=lambda item: (
+            _charge_datetime(item[0].get("end_date"), timezone).astimezone(datetime_timezone.utc),
+            _charge_datetime(item[0].get("start_date"), timezone).astimezone(datetime_timezone.utc),
+            str(item[0].get("charge_id", "")),
+        ))
+        start_dates = sorted({day.isoformat() for _, day, _, _, _, _ in entries})
+        end_dates = sorted({
+            _charge_datetime(charge.get("end_date"), timezone).date().isoformat()
+            for charge, _, _, _, _, _ in entries
+        })
+        dates = sorted(set(start_dates) | set(end_dates))
+        last_end_date = _charge_datetime(entries[-1][0].get("end_date"), timezone).date()
         ids = [str(item[0].get("charge_id", "")) for item in entries]
         missing_used_ids = [str(charge.get("charge_id", "")) for charge, _, _, status, _, _ in entries if status == "missing"]
         invalid_used_ids = [str(charge.get("charge_id", "")) for charge, _, _, status, _, _ in entries if status == "invalid"]
@@ -934,10 +995,28 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
             used_details.append("missing charge_energy_used for charge IDs " + ", ".join(missing_used_ids))
         if invalid_used_ids:
             used_details.append("invalid/non-positive charge_energy_used for charge IDs " + ", ".join(invalid_used_ids))
+        sessions = []
+        for charge, _, energy, used_status, _, session_cost_status in entries:
+            sessions.append({
+                "charge_id": str(charge.get("charge_id", "")),
+                "start_date": charge.get("start_date"),
+                "end_date": charge.get("end_date"),
+                "address": charge.get("address"),
+                "charge_energy_used": charge.get("charge_energy_used"),
+                "charge_energy_added": charge.get("charge_energy_added"),
+                "cost": charge.get("cost"),
+                "energy_used_uncertain": used_status != "valid",
+                "cost_uncertain": session_cost_status != "valid",
+                "overlap_uncertain": len(entries) > 1,
+            })
         groups.append({
             "candidate_id": _candidate_id(km),
             "charge_ids": ids,
-            "date": entries[0][1],
+            "date": last_end_date,
+            "start_date": start_dates[0],
+            "end_date": last_end_date.isoformat(),
+            "start_dates": start_dates,
+            "end_dates": end_dates,
             "dates": dates,
             "odometer_km": km,
             "quantity_kwh": float(quantity.quantize(Decimal("0.001"))) if quantity is not None else None,
@@ -954,8 +1033,9 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
             "price": float(exact_cost) if exact_cost is not None else None,
             "price_exact": format(exact_cost, "f") if exact_cost is not None else None,
             "cost_note": "; ".join(cost_details) if cost_details else "Sum of TeslaMate costs for every completed session",
-            "multi_day_group": len(dates) > 1,
+            "multi_day_group": len(entries) > 1 and (len(start_dates) > 1 or len(end_dates) > 1),
             "multi_session_group": len(entries) > 1,
+            "sessions": sessions,
         })
     for bad in invalid:
         groups.append({"charge_ids": [str(bad["charge_id"])], "status": "blocked", "reason": bad["reason"]})
@@ -965,7 +1045,7 @@ def make_groups(charges: list[dict[str, Any]], timezone_name: str) -> list[dict[
 
 
 def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, Any]:
-    return {
+    values = {
         "tank_id": settings.sm_tank_id,
         "date": datetime.strptime(candidate["date"], "%Y-%m-%d").strftime("%d.%m.%Y"),
         "type": "notfull",
@@ -979,6 +1059,10 @@ def _write_values(candidate: dict[str, Any], settings: Settings) -> dict[str, An
         "pricetype": 0,
         "currencyid": settings.sm_currency_id,
     }
+    values.update(_configured_spritmonitor_defaults(
+        settings.default_driving_style, settings.default_streets,
+    ))
+    return values
 
 
 def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
@@ -999,6 +1083,10 @@ def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
         "price": candidate.get("price_exact"),
         "cost_status": candidate.get("cost_status"),
         "cost_input_fingerprint": candidate.get("cost_input_fingerprint"),
+        "sessions": candidate.get("sessions", []),
+        "manual_review_eligible": candidate.get("manual_review_eligible", False),
+        "manual_review_reasons": candidate.get("manual_review_reasons", []),
+        "multi_day_tire_consistent": candidate.get("multi_day_tire_consistent"),
         "source_currency": settings.teslamate_cost_currency,
         "destination": {
             "sm_url": settings.sm_url,
@@ -1013,7 +1101,7 @@ def _write_fingerprint(candidate: dict[str, Any], settings: Settings) -> str:
 
 def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]], store: StateStore,
                   settings: Settings, length_unit: str = "km", currency_verified: bool | None = None,
-                  currency_error: str | None = None) -> dict[str, Any]:
+                  currency_error: str | None = None, spritmonitor_distance_unit: str | None = "km") -> dict[str, Any]:
     # TeslaMateApi's envelope-level unit is authoritative (not present on each charge).
     normalized_charges = []
     for item in charges:
@@ -1040,6 +1128,9 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
     ]
     currency_configured = (settings.sm_currency_id is not None and settings.sm_currency_id >= 0
                            and bool(settings.teslamate_cost_currency))
+    write_defaults = _configured_spritmonitor_defaults(
+        settings.default_driving_style, settings.default_streets,
+    )
     if not currency_configured:
         warnings.append("Set TESLAMATE_COST_CURRENCY and SPRITMONITOR_CURRENCY_ID explicitly; currency is never inferred.")
     elif not currency_verified:
@@ -1058,12 +1149,14 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         warnings.append("Groups containing multiple completed TeslaMate sessions require manual review; overlap or double counting cannot be excluded.")
     if any(group.get("energy_used_status") != "valid" for group in groups if group.get("candidate_id")):
         warnings.append("A charge group has missing or invalid charge_energy_used; its kWh total is omitted and writes are blocked.")
+    if spritmonitor_distance_unit != "km":
+        warnings.append("Spritmonitor vehicle tripunit is not verified as km; odometer/trip comparisons and writes are blocked.")
 
     # Every proposed interval is calculated from the real latest Spritmonitor entry.
     # Candidates are not projected as though an earlier proposal had already been written.
     last_odo = latest[2] if latest else None
     last_day = latest[1] if latest else None
-    candidate_dates: set[date] = set()
+    candidate_dates: set[str] = set()
     invalid_groups_exist = any(group.get("status") == "blocked" for group in groups)
     earlier_candidate_exists = False
     for group in groups:
@@ -1087,6 +1180,18 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         tire = store.tire_for(day)
         group["date"] = day.isoformat()
         group["tire_type"] = tire
+        tire_check_dates = {date.fromisoformat(value) for value in group["dates"]}
+        if tire_check_dates:
+            first_session_day, last_session_day = min(tire_check_dates), max(tire_check_dates)
+            tire_check_dates.update(
+                effective_day for row in tire_rows
+                if first_session_day <= (effective_day := date.fromisoformat(row["effective_date"])) <= last_session_day
+            )
+        session_date_tires = [store.tire_for(value) for value in tire_check_dates]
+        group["multi_day_tire_consistent"] = (
+            bool(session_date_tires) and all(value is not None for value in session_date_tires)
+            and len(set(session_date_tires)) == 1
+        )
         interval_days: list[date] = []
         if last_day is not None:
             current = last_day + timedelta(days=1)
@@ -1111,16 +1216,24 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         }
         group["trailer"] = trailer_used
         group["attributes"] = [value for value in [tire, "trailer" if trailer_used is True else None] if value]
+        group["write_defaults"] = dict(write_defaults)
         group["price_currency"] = settings.teslamate_cost_currency or None
         group["price_currency_id"] = settings.sm_currency_id
         group["price_currency_verified"] = bool(currency_verified and currency_configured)
         group["trip_km"] = None
         reasons: list[str] = []
+        manually_resolvable_reasons: list[str] = []
+        if spritmonitor_distance_unit != "km":
+            reasons.append("Spritmonitor vehicle tripunit is not verified as km")
         if group.get("cost_status") != "valid":
             cost_status = group.get("cost_status", "missing")
-            reasons.append(f"TeslaMate charge cost is {cost_status}; all completed-session costs are required")
+            cost_reason = f"TeslaMate charge cost is {cost_status}; all completed-session costs are required"
+            reasons.append(cost_reason)
+            manually_resolvable_reasons.append(cost_reason)
             if cost_status == "ambiguous_zero":
-                reasons.append("TeslaMateApi COALESCE(cost,0) makes zero ambiguous between a free charge and missing cost; no distinction is inferred")
+                zero_reason = "TeslaMateApi COALESCE(cost,0) makes zero ambiguous between a free charge and missing cost; no distinction is inferred"
+                reasons.append(zero_reason)
+                manually_resolvable_reasons.append(zero_reason)
         if not currency_configured:
             reasons.append("TeslaMate cost currency and Spritmonitor currency ID must both be explicitly configured")
         elif not currency_verified:
@@ -1134,11 +1247,20 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
         if earlier_candidate_exists and not historical_or_boundary:
             reasons.append("an earlier TeslaMate candidate has not been written; only the first safe candidate may be confirmed")
         if group["multi_day_group"]:
-            reasons.append("same odometer spans multiple dates; date/tire/trailer attribution is uncertain")
+            if group["multi_day_tire_consistent"]:
+                multi_day_reason = "multiple TeslaMate sessions span dates; latest session end date requires manual confirmation"
+                reasons.append(multi_day_reason)
+                manually_resolvable_reasons.append(multi_day_reason)
+            else:
+                reasons.append("multiple TeslaMate sessions span dates with missing or inconsistent tire attribution")
         if group["energy_used_status"] != "valid":
-            reasons.append(f"TeslaMate charge_energy_used is {group['energy_used_status']}; all completed-session values must be known and positive")
+            energy_reason = f"TeslaMate charge_energy_used is {group['energy_used_status']}; all completed-session values must be known and positive"
+            reasons.append(energy_reason)
+            manually_resolvable_reasons.append(energy_reason)
         if group["multi_session_group"]:
-            reasons.append("multiple TeslaMate sessions share this rounded odometer; possible overlap/double counting cannot be excluded and manual verification is required")
+            overlap_reason = "multiple TeslaMate sessions share this rounded odometer; possible overlap/double counting cannot be excluded and manual verification is required"
+            reasons.append(overlap_reason)
+            manually_resolvable_reasons.append(overlap_reason)
         if not tire:
             reasons.append("no tire type configured for this effective date")
         if latest and ((day == latest[1]) or (latest[2] is not None and group["odometer_km"] == int(latest[2].quantize(Decimal("1"), rounding=ROUND_HALF_UP)))):
@@ -1155,13 +1277,15 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
                 group["trip_km"] = float(trip.quantize(Decimal("0.1")))
         # An existing record at the same date or odometer may have been recorded with a different
         # quantity. Do not treat a fuzzy match as permission to update or create another record.
+        group_boundary_dates = set(group.get("start_dates", [])) | set(group.get("end_dates", []))
         for existing, existing_day, existing_odo in parsed_existing:
-            if existing_day == day or (existing_odo is not None and int(existing_odo.quantize(Decimal("1"), rounding=ROUND_HALF_UP)) == group["odometer_km"]):
+            if ((existing_day is not None and existing_day.isoformat() in group_boundary_dates)
+                    or (existing_odo is not None and int(existing_odo.quantize(Decimal("1"), rounding=ROUND_HALF_UP)) == group["odometer_km"])):
                 reasons.append("possible duplicate matches an existing entry; existing records are never modified")
                 break
-        if day in candidate_dates:
+        if candidate_dates.intersection(group_boundary_dates):
             reasons.append("another TeslaMate group on this date may duplicate a Spritmonitor entry")
-        candidate_dates.add(day)
+        candidate_dates.update(group_boundary_dates)
         journal = store.write_status(group["candidate_id"])
         if journal:
             reasons.append(f"write previously attempted; journal status is {journal['status']} and it will not be retried")
@@ -1180,6 +1304,16 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
                     "action": "manual review; existing Spritmonitor entries are never amended and this group will not be rewritten",
                 }
                 reasons.append("same-odometer group changed after a write attempt; new group contents remain visible for manual review")
+        group["manual_review_reasons"] = list(dict.fromkeys([
+            "multi_session_date_span" if "sessions span dates" in reason else
+            "multi_session_overlap" if "multiple TeslaMate sessions" in reason else
+            "energy_incomplete_or_invalid" if "charge_energy_used" in reason else
+            "cost_incomplete_or_invalid"
+            for reason in manually_resolvable_reasons
+        ]))
+        group["manual_review_eligible"] = bool(manually_resolvable_reasons) and all(
+            reason in manually_resolvable_reasons for reason in reasons
+        )
         group["status"] = "eligible_for_explicit_write" if not reasons else "review_required"
         group["reasons"] = reasons
         group["write_fingerprint"] = _write_fingerprint(group, settings)
@@ -1191,6 +1325,7 @@ def build_preview(charges: list[dict[str, Any]], fuelings: list[dict[str, Any]],
 
     return {
         "mode": "read_only_preview",
+        "write_defaults": write_defaults,
         "cost_contract": {
             "source": "TeslaMate charge cost",
             "aggregation": "sum every completed session at the rounded odometer; no partial sums",
@@ -1256,8 +1391,9 @@ class Synchronizer:
         length_unit = "km"
         if isinstance(tm, TeslaMateApi):
             length_unit = tm.length_unit or ""
+        spritmonitor_distance_unit = _verified_spritmonitor_distance_unit(sm, self.settings.sm_vehicle_id)
         return build_preview(charges, fuelings, self.store, self.settings, length_unit,
-                             currency_verified, currency_error)
+                             currency_verified, currency_error, spritmonitor_distance_unit)
 
     def reconciliation(self) -> dict[str, Any]:
         """Read both paginated sources and compare records; this method never writes."""
@@ -1272,7 +1408,8 @@ class Synchronizer:
             self.settings.sm_currency_id, self.settings.teslamate_cost_currency, spritmonitor_distance_unit,
         )
 
-    def write(self, candidate_id: str, fingerprint: str, confirmed: bool) -> dict[str, Any]:
+    def write(self, candidate_id: str, fingerprint: str, confirmed: bool,
+              manual_values: dict[str, Any] | None = None) -> dict[str, Any]:
         if not confirmed:
             raise UnsafeWrite("confirm=true is required; writes are never triggered by preview")
         if not isinstance(fingerprint, str) or len(fingerprint) != 64:
@@ -1286,13 +1423,37 @@ class Synchronizer:
         candidate = next((item for item in preview["items"] if item.get("candidate_id") == candidate_id), None)
         if candidate is None:
             raise UnsafeWrite("candidate no longer exists in the latest preview")
-        if candidate["status"] != "eligible_for_explicit_write":
+        normalized_manual_values = None
+        if manual_values is not None:
+            if not isinstance(manual_values, dict) or manual_values.get("confirmed") is not True:
+                raise UnsafeWrite("manual_values.confirmed=true is required")
+            if not candidate.get("manual_review_eligible"):
+                raise UnsafeWrite("candidate is not explicitly eligible for manual review values")
+            if set(manual_values) != {"quantity_kwh", "price", "confirmed"}:
+                raise UnsafeWrite("manual_values must contain only quantity_kwh, price, and confirmed")
+            raw_quantity, raw_price = manual_values.get("quantity_kwh"), manual_values.get("price")
+            if (isinstance(raw_quantity, bool) or not isinstance(raw_quantity, (int, float, Decimal))
+                    or isinstance(raw_price, bool) or not isinstance(raw_price, (int, float, Decimal))):
+                raise UnsafeWrite("manual quantity_kwh and price must be JSON numbers")
+            quantity = _as_number(raw_quantity)
+            price = _as_number(raw_price)
+            if quantity is None or quantity <= 0:
+                raise UnsafeWrite("manual quantity_kwh must be a finite number greater than zero")
+            if price is None or price < 0:
+                raise UnsafeWrite("manual price must be a finite non-negative number")
+            normalized_manual_values = {
+                "quantity_kwh": format(quantity, "f"),
+                "price": format(price, "f"),
+            }
+        elif candidate["status"] != "eligible_for_explicit_write":
             raise UnsafeWrite("candidate is not safe to write: " + "; ".join(candidate.get("reasons", [])))
         if not hmac.compare_digest(candidate["write_fingerprint"], fingerprint):
             raise UnsafeWrite("preview content changed; review the latest preview and confirm its fingerprint")
         if self.store.write_status(candidate_id):
             raise UnsafeWrite("this candidate has already been attempted; refusing retry")
         _, sm = self._clients()
+        if _verified_spritmonitor_distance_unit(sm, self.settings.sm_vehicle_id) != "km":
+            raise UnsafeWrite("Spritmonitor vehicle tripunit is not verified as km; refusing odometer/trip write")
         currency_verified, currency_error = self._verify_currency(sm)
         if not currency_verified:
             raise UnsafeWrite(currency_error or "Spritmonitor currency is not verified")
@@ -1300,6 +1461,9 @@ class Synchronizer:
         if not reserved:
             raise UnsafeWrite("another request already reserved this candidate")
         values = _write_values(candidate, self.settings)
+        if normalized_manual_values is not None:
+            values["quantity"] = normalized_manual_values["quantity_kwh"]
+            values["price"] = normalized_manual_values["price"]
         try:
             result = sm.add_fueling(values)
         except Exception as exc:
@@ -1307,4 +1471,7 @@ class Synchronizer:
             self.store.finish_write(candidate_id, "unknown", f"outcome uncertain: {type(exc).__name__}: {exc}")
             raise SyncError("Spritmonitor write outcome is uncertain; candidate is locked against retry") from exc
         self.store.finish_write(candidate_id, "succeeded", json.dumps(result, ensure_ascii=False))
-        return {"candidate_id": candidate_id, "status": "succeeded", "result": result}
+        response = {"candidate_id": candidate_id, "status": "succeeded", "result": result}
+        if normalized_manual_values is not None:
+            response["manual_values"] = normalized_manual_values
+        return response
